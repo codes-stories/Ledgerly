@@ -45,6 +45,7 @@ export default function Home() {
   const [detail, setDetail] = useState<Transaction | null>(null);
   const [showStatement, setShowStatement] = useState(false);
   const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [route, setRoute] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
 
@@ -77,10 +78,30 @@ export default function Home() {
 
   useEffect(() => {
     const savedToken = window.localStorage.getItem('ledgerly-token') || '';
-    const savedRole = (window.localStorage.getItem('ledgerly-role') || 'owner') as Role;
+    const currentPath = window.location.pathname;
+    const inferredRole = currentPath.startsWith('/operations') ? 'ops' : 'owner';
+    const savedRole = (window.localStorage.getItem('ledgerly-role') || inferredRole) as Role;
     setToken(savedToken); setRole(savedRole);
+    setRoute(currentPath);
+    if (currentPath === '/register') setMode('register');
   }, []);
   useEffect(() => { if (token) refresh().catch((error: Error) => setNotice(error.message)); }, [token, role]);
+  useEffect(() => {
+    if (!token) return;
+    if (role === 'ops') {
+      const target = route === '/operations/businesses' ? 'business-list' : route === '/operations/investigations' ? 'investigations' : 'ops-review';
+      requestAnimationFrame(() => document.getElementById(target)?.scrollIntoView({ block: 'start' }));
+      return;
+    }
+    if (route === '/business/statement') { setShowStatement(true); return; }
+    if (route.startsWith('/business/transactions/')) {
+      const transactionID = route.split('/').pop();
+      const selected = transactions.find((transaction) => transaction.id === transactionID);
+      if (selected) setDetail(selected);
+    }
+    const target = businessTarget(route);
+    if (target) requestAnimationFrame(() => document.getElementById(target)?.scrollIntoView({ block: 'start' }));
+  }, [route, token, role, transactions]);
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault(); setBusy(true); setNotice('');
@@ -93,7 +114,7 @@ export default function Home() {
     try {
       const response = await fetch(`${API}${endpoint}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Sign in failed');
-      setToken(result.access_token); setRole(result.role); window.localStorage.setItem('ledgerly-token', result.access_token); window.localStorage.setItem('ledgerly-role', result.role); setNotice('');
+      setToken(result.access_token); setRole(result.role); window.localStorage.setItem('ledgerly-token', result.access_token); window.localStorage.setItem('ledgerly-role', result.role); const home = result.role === 'ops' ? '/operations/overview' : '/business/overview'; window.history.replaceState({}, '', home); setRoute(home); setNotice('');
     } catch (error) { setNotice((error as Error).message); } finally { setBusy(false); }
   };
 
@@ -133,9 +154,9 @@ export default function Home() {
   };
   if (!token) return <main className="auth-shell"><header className="brand"><span className="brand-mark">L</span><span>Ledgerly</span><span className="tagline">Every dollar, accounted for.</span></header><section className="auth-card"><p className="eyebrow">Business finance workspace</p><h1>{mode === 'register' ? 'Create your business account' : 'Welcome back'}</h1><p className="muted">See every balance change, payment, and card event in one place.</p><div className="segmented"><button className={role === 'owner' ? 'selected' : ''} onClick={() => setRole('owner')}>Business owner</button><button className={role === 'ops' ? 'selected' : ''} onClick={() => { setRole('ops'); setMode('login'); }}>Operations</button></div><form onSubmit={submit} className="form-stack">{mode === 'register' && role === 'owner' && <><label>Full name<input name="full_name" required autoComplete="name" /></label><label>Business name<input name="business_name" required /></label></>}<label>Email<input name="email" type="email" required autoComplete="email" /></label><label>Password<input name="password" type="password" required autoComplete={mode === 'register' ? 'new-password' : 'current-password'} /></label><button className="primary" disabled={busy}>{busy ? 'Please wait…' : mode === 'register' ? 'Create account' : role === 'ops' ? 'Sign in to operations' : 'Sign in'}</button></form>{role === 'owner' && <button className="text-button" onClick={() => setMode(mode === 'login' ? 'register' : 'login')}>{mode === 'login' ? 'Create a business account' : 'I already have an account'}</button>}{notice && <p className="notice error">{notice}</p>}</section><p className="footnote">Simulated banking environment · Fictional customer data · USD</p></main>;
 
-  if (role === 'ops') return <main className="app-shell"><Header onLogout={() => logout(setToken)} name="Operations review" links={[{ label: 'Overview', href: '#ops-overview' }, { label: 'Review queue', href: '#ops-review' }, { label: 'Businesses', href: '#business-list' }]} /><section className="content"><div id="ops-overview" className="page-heading"><div><p className="eyebrow">Operations</p><h1>Review the full ledger</h1><p className="muted">Cross-business account activity, imported records, and open investigations.</p></div><button className="primary compact" onClick={async () => { try { const result = await request('/api/v1/ops/reconciliation/runs', { method: 'POST', body: '{}' }); setNotice(`Reconciliation complete · ${result.findings} findings`); await refresh(); } catch (error) { setNotice((error as Error).message); } }}>Run reconciliation</button></div>{notice && <p className="notice" role="status">{notice}</p>}<OpsDashboard data={opsData} request={request} refresh={refresh} /></section></main>;
+  if (role === 'ops') return <main className="app-shell"><Header onLogout={() => logout(setToken)} name="Operations review" links={opsLinks} /><section className="content"><div id="ops-overview" className="page-heading"><div><p className="eyebrow">Operations</p><h1>{route.startsWith('/operations') ? opsPageTitle(route) : 'Review the full ledger'}</h1><p className="muted">Cross-business account activity, imported records, and open investigations.</p></div><button className="primary compact" onClick={async () => { try { const result = await request('/api/v1/ops/reconciliation/runs', { method: 'POST', body: '{}' }); setNotice(`Reconciliation complete · ${result.findings} findings`); await refresh(); } catch (error) { setNotice((error as Error).message); } }}>Run reconciliation</button></div>{notice && <p className="notice" role="status">{notice}</p>}<OpsDashboard data={opsData} request={request} refresh={refresh} initialTab={opsTab(route)} /></section></main>;
 
-  return <main className="app-shell"><Header onLogout={() => logout(setToken)} name={account?.account_number || 'Business account'} links={[{ label: 'Overview', href: '#overview' }, { label: 'Activity', href: '#activity' }, { label: 'Cards', href: '#cards' }, { label: 'Payments', href: '#payments' }, { label: 'Connections', href: '#connections' }]} /><section id="overview" className="content"><div className="page-heading"><div><p className="eyebrow">Business overview</p><h1>Good business starts with a clear balance.</h1><p className="muted">Your money, account activity, and outgoing payments at a glance.</p></div><div className="heading-actions"><button className="secondary compact" onClick={() => setShowStatement(true)}>View statement</button>{accounts.length > 1 && <select aria-label="Choose account" value={accountID} onChange={(e) => refresh(e.target.value)}>{accounts.map((a) => <option key={a.id} value={a.id}>{a.account_number}</option>)}</select>}</div></div>{notice && <p className="notice" role="status">{notice}</p>}
+  return <main className="app-shell"><Header onLogout={() => logout(setToken)} name={account?.account_number || 'Business account'} links={ownerLinks} /><section id="overview" className="content"><div className="page-heading"><div><p className="eyebrow">Business overview</p><h1>{route.startsWith('/business') ? businessPageTitle(route) : 'Good business starts with a clear balance.'}</h1><p className="muted">Your money, account activity, and outgoing payments at a glance.</p></div><div className="heading-actions"><button className="secondary compact" onClick={() => setShowStatement(true)}>View statement</button>{accounts.length > 1 && <select aria-label="Choose account" value={accountID} onChange={(e) => refresh(e.target.value)}>{accounts.map((a) => <option key={a.id} value={a.id}>{a.account_number}</option>)}</select>}</div></div>{notice && <p className="notice" role="status">{notice}</p>}
     {balance && <section className="balance-grid"><article className="balance-card"><span>Available balance</span><strong>{money(balance.available_balance_cents, balance.currency)}</strong><small>Ready to spend or send</small></article><article className="metric-card"><span>Ledger balance</span><strong>{money(balance.ledger_balance_cents, balance.currency)}</strong><small>Posted account activity</small></article><article className="metric-card"><span>Pending holds</span><strong>{money(balance.active_holds_cents, balance.currency)}</strong><small>Reserved for pending activity</small></article></section>}
     <div id="activity" className="dashboard-grid"><section className="panel activity-panel"><div className="panel-heading"><div><h2>Recent activity</h2><p>Posted changes to your account balance</p></div><span className="count">{transactions.length}</span></div>{transactions.length ? <div className="table-wrap"><table><thead><tr><th>Transaction</th><th>Reference</th><th>Date</th><th className="right">Amount</th></tr></thead><tbody>{transactions.map((t) => <tr key={t.id}><td><button className="detail-trigger" onClick={() => setDetail(t)}>{t.description}</button><small>{t.transaction_type.replaceAll('_', ' ')}</small></td><td className="mono">{t.reference}</td><td>{date(t.created_at)}</td><td className={`right amount ${t.direction}`}>{t.direction === 'debit' ? '−' : '+'}{money(t.amount_cents, t.currency)}</td></tr>)}</tbody></table></div> : <Empty title="No posted activity yet" text="Fund your account to see your first balance entry here." />}</section>
     <aside className="side-column"><section className="panel"><div className="panel-heading"><div><h2>Quick actions</h2><p>Available funds: {balance ? money(balance.available_balance_cents) : '—'}</p></div></div><form className="inline-form" onSubmit={(e) => perform(e, async (d) => { await request(`/api/v1/accounts/${accountID}/fund`, { method: 'POST', headers: { 'Idempotency-Key': `demo-${crypto.randomUUID()}` }, body: JSON.stringify({ amount_cents: dollarsToCents(d.get('amount')) }) }); })}><label>Demo funding amount<input name="amount" inputMode="decimal" placeholder="500.00" required /></label><button className="primary" disabled={busy}>Add sandbox funds</button><small>Demo funding is simulated. Stripe funding can be initiated via the API.</small></form><div className="divider"/><form className="inline-form" onSubmit={(e) => perform(e, async (d) => { await request(`/api/v1/accounts/${accountID}/payments`, { method: 'POST', headers: { 'Idempotency-Key': `pay-${crypto.randomUUID()}` }, body: JSON.stringify({ recipient_name: d.get('recipient'), recipient_account_mask: d.get('mask'), amount_cents: dollarsToCents(d.get('pay_amount')) }) }); })}><h3>Send a payment</h3><label>Recipient<input name="recipient" required placeholder="Northstar Supply Co." /></label><label>Account number ending<input name="mask" required placeholder="•••• 1842" /></label><label>Amount<input name="pay_amount" inputMode="decimal" required placeholder="0.00" /></label><button className="secondary" disabled={busy}>Review and reserve payment</button><small>Outbound transfers run through the internal simulator.</small></form></section></aside>
@@ -146,11 +167,44 @@ export default function Home() {
 function Header({ name, onLogout, links = [] }: { name: string; onLogout: () => void; links?: { label: string; href: string }[] }) { return <header className="topbar"><Link className="brand" href="/"><span className="brand-mark">L</span><span>Ledgerly</span></Link><nav className="main-nav" aria-label="Main navigation">{links.map((link) => <a key={link.href} href={link.href}>{link.label}</a>)}</nav><div className="topbar-right"><span className="environment"><i />Sandbox workspace</span><span className="account-label">{name}</span><button className="text-button" onClick={onLogout}>Sign out</button></div></header>; }
 function logout(setToken: (value: string) => void) { window.localStorage.removeItem('ledgerly-token'); window.localStorage.removeItem('ledgerly-role'); setToken(''); }
 function Empty({ title, text }: { title: string; text: string }) { return <div className="empty"><span>↗</span><b>{title}</b><p>{text}</p></div>; }
-function OpsDashboard({ data, request, refresh }: { data: Record<string, unknown>; request: (path: string, options?: RequestInit) => Promise<Record<string, unknown>>; refresh: () => Promise<void> }) {
-  const [tab, setTab] = useState('Accounts');
+const ownerLinks = [
+  { label: 'Overview', href: '/business/overview' }, { label: 'Account', href: '/business/account' }, { label: 'Activity', href: '/business/transactions' },
+  { label: 'Cards', href: '/business/cards' }, { label: 'Payments', href: '/business/payments' },
+  { label: 'Statement', href: '/business/statement' }, { label: 'Connections', href: '/business/connections' },
+];
+const opsLinks = [
+  { label: 'Overview', href: '/operations/overview' }, { label: 'Businesses', href: '/operations/businesses' }, { label: 'Accounts', href: '/operations/accounts' },
+  { label: 'Transactions', href: '/operations/transactions' }, { label: 'Cards', href: '/operations/cards' },
+  { label: 'Payments', href: '/operations/payments' }, { label: 'Reconciliation', href: '/operations/reconciliation' },
+  { label: 'Webhooks', href: '/operations/webhooks' }, { label: 'External records', href: '/operations/external-records' },
+  { label: 'Investigations', href: '/operations/investigations' }, { label: 'Audit', href: '/operations/audit' },
+];
+function businessTarget(path: string) {
+  if (path === '/business/activity' || path === '/business/transactions' || path.startsWith('/business/transactions/')) return 'activity';
+  if (path === '/business/cards') return 'cards';
+  if (path === '/business/payments') return 'payments';
+  if (path === '/business/connections') return 'connections';
+  return path.startsWith('/business/') ? 'overview' : '';
+}
+function businessPageTitle(path: string) {
+  const titles: Record<string, string> = { '/business/overview': 'Business overview', '/business/account': 'Account details', '/business/activity': 'Transaction history', '/business/transactions': 'Transaction history', '/business/cards': 'Card management', '/business/payments': 'Payments', '/business/statement': 'Account statement', '/business/connections': 'Sandbox connections' };
+  if (path.startsWith('/business/transactions/')) return 'Transaction details';
+  return titles[path] || 'Business overview';
+}
+function opsTab(path: string) {
+  const tabs: Record<string, string> = { '/operations/accounts': 'Accounts', '/operations/businesses': 'Accounts', '/operations/transactions': 'Transactions', '/operations/cards': 'Cards', '/operations/payments': 'Payments', '/operations/reconciliation': 'Reconciliation', '/operations/investigations': 'Reconciliation', '/operations/webhooks': 'Webhooks', '/operations/external-records': 'External records', '/operations/audit': 'Audit' };
+  return tabs[path] || 'Accounts';
+}
+function opsPageTitle(path: string) {
+  const titles: Record<string, string> = { '/operations/businesses': 'Businesses', '/operations/accounts': 'Business accounts', '/operations/transactions': 'All transactions', '/operations/cards': 'Card events', '/operations/payments': 'Payment monitoring', '/operations/reconciliation': 'Reconciliation', '/operations/investigations': 'Investigation queue', '/operations/webhooks': 'Webhook events', '/operations/external-records': 'External bank transactions', '/operations/audit': 'Audit log' };
+  return titles[path] || 'Review the full ledger';
+}
+function OpsDashboard({ data, request, refresh, initialTab }: { data: Record<string, unknown>; request: (path: string, options?: RequestInit) => Promise<Record<string, unknown>>; refresh: () => Promise<void>; initialTab: string }) {
+  const [tab, setTab] = useState(initialTab);
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(0);
   const tabs = ['Accounts', 'Transactions', 'Cards', 'Payments', 'Reconciliation', 'Webhooks', 'External records', 'Audit'];
+  useEffect(() => { setTab(initialTab); setPage(0); }, [initialTab]);
   const overview = data.overview as { businesses?: number; accounts?: number; open_cases?: number; webhook_failures?: number } | undefined;
   const payloadKeys: Record<string, string> = { Accounts:'accts', Transactions:'tx', Cards:'cardRows', Payments:'payRows', Reconciliation:'cases', Webhooks:'webhooks', 'External records':'external', Audit:'audit' };
   const keyName = payloadKeys[tab]; const response = data[keyName] as Record<string, unknown> | undefined; const rows = response ? Object.values(response)[0] as OpsRow[] : [];

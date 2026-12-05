@@ -39,6 +39,14 @@ The operations login issues an `ops` JWT. Owner account routes reject operations
 
 Open the Next.js dashboard at `http://localhost:3000`. Compose starts the production frontend and API together; for frontend development, use `cd frontend && npm run dev`. The sign-in page has separate owner registration/login and operations login entry points. The demo operations account is `ops@ledgerly.test` / `LedgerlyOpsDemo2026!`.
 
+### Frontend pages
+
+The UI has direct route URLs for each major screen. Sign in first; owner routes require an owner session and operations routes require the operations demo session.
+
+- Authentication: `/login`, `/register`
+- Owner: `/business/overview`, `/business/account`, `/business/transactions`, `/business/transactions/{transactionID}`, `/business/cards`, `/business/payments`, `/business/statement`, `/business/connections`
+- Operations: `/operations/overview`, `/operations/businesses`, `/operations/accounts`, `/operations/transactions`, `/operations/cards`, `/operations/payments`, `/operations/reconciliation`, `/operations/investigations`, `/operations/webhooks`, `/operations/external-records`, `/operations/audit`
+
 ## Plaid Sandbox import
 
 Set `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENCRYPTION_KEY` (base64-encoded 32-byte key), and optional `PLAID_WEBHOOK_URL` in `.env`. Plaid integration routes create Sandbox Link tokens, exchange the Link public token, and import external transactions. Plaid imports never fund or debit the Ledgerly ledger. No credentials are supplied, so live Sandbox verification remains outstanding.
