@@ -1,0 +1,5 @@
+DROP TABLE IF EXISTS ledger_accounts;
+DROP TABLE IF EXISTS accounts;
+DROP TABLE IF EXISTS business_members;
+DROP TABLE IF EXISTS businesses;
+DROP TABLE IF EXISTS users;
