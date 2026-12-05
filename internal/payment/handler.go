@@ -1,0 +1,113 @@
+package payment
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/your-github-username/ledgerly/internal/middleware"
+)
+
+type Handler struct{ service *Service }
+
+func NewHandler(db *pgxpool.Pool, provider Provider) *Handler {
+	return &Handler{service: New(db, provider)}
+}
+
+func (h *Handler) Routes(r chi.Router) {
+	r.Get("/{accountID}/payments", h.list)
+	r.Post("/{accountID}/payments", h.create)
+	r.Post("/{accountID}/payments/{paymentID}/complete", h.complete)
+	r.Post("/{accountID}/payments/{paymentID}/return", h.returnPayment)
+}
+
+func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
+	user, _ := middleware.UserID(r.Context())
+	items, err := h.service.List(r.Context(), user, chi.URLParam(r, "accountID"))
+	if err != nil {
+		write(w, http.StatusInternalServerError, map[string]string{"error": "could not list payments"})
+		return
+	}
+	write(w, http.StatusOK, map[string]any{"payments": items})
+}
+
+func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		RecipientName        string `json:"recipient_name"`
+		RecipientAccountMask string `json:"recipient_account_mask"`
+		Amount               int64  `json:"amount_cents"`
+	}
+	if err := decode(w, r, &in); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	user, _ := middleware.UserID(r.Context())
+	out, err := h.service.Create(r.Context(), user, chi.URLParam(r, "accountID"), r.Header.Get("Idempotency-Key"), in.RecipientName, in.RecipientAccountMask, in.Amount)
+	if errors.Is(err, ErrNotFound) {
+		write(w, http.StatusNotFound, map[string]string{"error": "account not found"})
+	} else if errors.Is(err, ErrInsufficient) {
+		write(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+	} else if errors.Is(err, ErrConflict) {
+		write(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	} else if err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	} else {
+		status := http.StatusCreated
+		if out.Duplicate {
+			status = http.StatusOK
+		}
+		write(w, status, out)
+	}
+}
+
+func (h *Handler) complete(w http.ResponseWriter, r *http.Request) {
+	h.change(w, r, "completed")
+}
+
+func (h *Handler) returnPayment(w http.ResponseWriter, r *http.Request) {
+	h.change(w, r, "returned")
+}
+
+func (h *Handler) change(w http.ResponseWriter, r *http.Request, status string) {
+	var in struct {
+		ProviderEventID string `json:"provider_event_id"`
+	}
+	if err := decode(w, r, &in); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	user, _ := middleware.UserID(r.Context())
+	var out Payment
+	var err error
+	if status == "completed" {
+		out, err = h.service.Complete(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "paymentID"), in.ProviderEventID)
+	} else {
+		out, err = h.service.Return(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "paymentID"), in.ProviderEventID)
+	}
+	switch {
+	case errors.Is(err, ErrNotFound):
+		write(w, http.StatusNotFound, map[string]string{"error": "payment not found"})
+	case errors.Is(err, ErrInvalidState), errors.Is(err, ErrEventConflict):
+		write(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	case err != nil:
+		write(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		responseStatus := http.StatusCreated
+		if out.Duplicate {
+			responseStatus = http.StatusOK
+		}
+		write(w, responseStatus, out)
+	}
+}
+
+func decode(w http.ResponseWriter, r *http.Request, out any) error {
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(out)
+}
+
+func write(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}

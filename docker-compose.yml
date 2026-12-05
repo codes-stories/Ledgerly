@@ -1,55 +1,59 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: ledgerly-postgres
-    restart: unless-stopped
     environment:
       POSTGRES_DB: ledgerly
       POSTGRES_USER: ledgerly
       POSTGRES_PASSWORD: ledgerly_dev_only
-    ports:
-      - "5433:5432"
-    volumes:
-      - ledgerly_pgdata:/var/lib/postgresql/data
+    ports: ["5433:5432"]
+    volumes: [ledgerly_pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ledgerly -d ledgerly"]
       interval: 5s
       timeout: 3s
       retries: 10
-
   migrate:
     image: migrate/migrate:v4.18.3
-    container_name: ledgerly-migrate
     depends_on:
       postgres:
         condition: service_healthy
-    volumes:
-      - ./migrations:/migrations:ro
-    command:
-      - "-path=/migrations"
-      - "-database=postgres://ledgerly:ledgerly_dev_only@postgres:5432/ledgerly?sslmode=disable"
-      - "up"
+    volumes: ["./migrations:/migrations:ro"]
+    command: ["-path=/migrations", "-database=postgres://ledgerly:ledgerly_dev_only@postgres:5432/ledgerly?sslmode=disable", "up"]
     restart: "no"
-
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: ledgerly-api
-    restart: unless-stopped
+    build: .
     environment:
       APP_ENV: development
       PORT: "8080"
       DATABASE_URL: postgres://ledgerly:ledgerly_dev_only@postgres:5432/ledgerly?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:-local-development-secret-change-this-to-at-least-32-chars}
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      PLAID_CLIENT_ID: ${PLAID_CLIENT_ID:-}
+      PLAID_SECRET: ${PLAID_SECRET:-}
+      PLAID_ENCRYPTION_KEY: ${PLAID_ENCRYPTION_KEY:-}
+      PLAID_WEBHOOK_URL: ${PLAID_WEBHOOK_URL:-}
       DB_MAX_CONNS: "10"
       DB_MIN_CONNS: "2"
       DB_MAX_CONN_LIFETIME: 30m
       DB_HEALTH_TIMEOUT: 3s
-    ports:
-      - "8080:8080"
+    ports: ["8080:8080"]
     depends_on:
       migrate:
         condition: service_completed_successfully
-
+  web:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8080}
+        NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ${NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY:-}
+    environment:
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+    ports: ["3000:3000"]
+    depends_on:
+      api:
+        condition: service_started
 volumes:
   ledgerly_pgdata:

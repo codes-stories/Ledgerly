@@ -12,73 +12,106 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-
+	"github.com/your-github-username/ledgerly/internal/account"
+	"github.com/your-github-username/ledgerly/internal/auth"
+	cardpkg "github.com/your-github-username/ledgerly/internal/card"
 	"github.com/your-github-username/ledgerly/internal/config"
-	"github.com/your-github-username/ledgerly/internal/database"
+	dbpkg "github.com/your-github-username/ledgerly/internal/database"
+	plaidpkg "github.com/your-github-username/ledgerly/internal/integrations/plaid"
+	integrationstatus "github.com/your-github-username/ledgerly/internal/integrations/status"
+	stripepkg "github.com/your-github-username/ledgerly/internal/integrations/stripe"
+	authmw "github.com/your-github-username/ledgerly/internal/middleware"
+	ops "github.com/your-github-username/ledgerly/internal/operations"
+	paymentpkg "github.com/your-github-username/ledgerly/internal/payment"
 )
 
 func main() {
-	cfg, err := config.Load()
-	if err != nil {
-		log.Fatalf("load config: %v", err)
+	cfg, e := config.Load()
+	if e != nil {
+		log.Fatal(e)
 	}
-
-	db, err := database.NewPool(context.Background(), cfg)
-	if err != nil {
-		log.Fatalf("connect database: %v", err)
+	db, e := dbpkg.NewPool(context.Background(), cfg)
+	if e != nil {
+		log.Fatal(e)
 	}
 	defer db.Close()
-
-	router := chi.NewRouter()
-	router.Use(middleware.RequestID)
-	router.Use(middleware.RealIP)
-	router.Use(middleware.Recoverer)
-	router.Use(middleware.Timeout(15 * time.Second))
-
-	router.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok bro is server is up now "))
-	})
-
-	router.Get("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), cfg.DBHealthTimeout)
+	r := chi.NewRouter()
+	r.Use(cors(cfg.WebOrigin))
+	r.Use(middleware.RequestID, middleware.RealIP, middleware.Recoverer, middleware.Timeout(15*time.Second))
+	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200); _, _ = w.Write([]byte("ok")) })
+	r.Get("/readyz", func(w http.ResponseWriter, q *http.Request) {
+		ctx, cancel := context.WithTimeout(q.Context(), cfg.DBHealthTimeout)
 		defer cancel()
-
-		if err := db.Ping(ctx); err != nil {
-			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		if e := db.Ping(ctx); e != nil {
+			http.Error(w, "database unavailable", 503)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(200)
 		_, _ = w.Write([]byte("ready"))
 	})
-
-	server := &http.Server{
-		Addr:              ":" + cfg.Port,
-		Handler:           router,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	serverErr := make(chan error, 1)
-	go func() {
-		log.Printf("ledgerly API listening on :%s (env=%s)", cfg.Port, cfg.AppEnv)
-		serverErr <- server.ListenAndServe()
-	}()
-
-	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ah := auth.NewHandler(db, cfg.JWTSecret)
+	ac := account.New(db)
+	ch := cardpkg.NewHandler(db)
+	ph := paymentpkg.NewHandler(db, paymentpkg.SimulatedProvider{})
+	sh := stripepkg.NewHandler(db, cfg.StripeSecretKey, cfg.StripeWebhookSecret)
+	phd := plaidpkg.NewHandler(db, cfg.PlaidClientID, cfg.PlaidSecret, cfg.PlaidEncryptionKey, cfg.PlaidWebhookURL)
+	oh := ops.New(db)
+	r.Route("/api/v1", func(api chi.Router) {
+		api.Route("/auth", ah.Routes)
+		api.Route("/webhooks", sh.WebhookRoutes)
+		api.Group(func(p chi.Router) {
+			p.Use(authmw.Auth(cfg.JWTSecret), authmw.RequireRole("ops"))
+			p.Route("/ops", oh.Routes)
+		})
+		api.Group(func(p chi.Router) {
+			p.Use(authmw.Auth(cfg.JWTSecret), authmw.RequireRole("owner"))
+			p.Get("/integrations/status", integrationstatus.Handler(
+				cfg.StripeSecretKey, cfg.StripeWebhookSecret,
+				cfg.PlaidClientID, cfg.PlaidSecret, cfg.PlaidEncryptionKey,
+			))
+			p.Route("/accounts", func(accounts chi.Router) {
+				ac.Routes(accounts)
+				ch.Routes(accounts)
+				ph.Routes(accounts)
+				sh.FundingRoutes(accounts)
+				phd.Routes(accounts)
+			})
+		})
+	})
+	srv := &http.Server{Addr: ":" + cfg.Port, Handler: r, ReadHeaderTimeout: 5 * time.Second}
+	errs := make(chan error, 1)
+	go func() { log.Printf("Ledgerly API listening on :%s", cfg.Port); errs <- srv.ListenAndServe() }()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
 	select {
-	case err := <-serverErr:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("http server: %v", err)
+	case e := <-errs:
+		if e != nil && !errors.Is(e, http.ErrServerClosed) {
+			log.Fatal(e)
 		}
-	case <-signalCtx.Done():
+	case <-ctx.Done():
 	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if e := srv.Shutdown(shut); e != nil {
+		log.Printf("shutdown: %v", e)
+	}
+}
 
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("graceful shutdown: %v", err)
+func cors(allowedOrigin string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
+			if origin == allowedOrigin || (allowedOrigin == "http://localhost:3000" && origin == "http://127.0.0.1:3000") {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, Stripe-Signature")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
 }

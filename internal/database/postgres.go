@@ -6,33 +6,27 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/your-github-username/ledgerly/internal/config"
 )
 
-func NewPool(ctx context.Context, cfg config.Config) (*pgxpool.Pool, error) {
-	poolConfig, err := pgxpool.ParseConfig(cfg.DatabaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse database URL: %w", err)
+func NewPool(ctx context.Context, c config.Config) (*pgxpool.Pool, error) {
+	pc, e := pgxpool.ParseConfig(c.DatabaseURL)
+	if e != nil {
+		return nil, fmt.Errorf("parse database URL: %w", e)
 	}
-
-	poolConfig.MaxConns = cfg.DBMaxConns
-	poolConfig.MinConns = cfg.DBMinConns
-	poolConfig.MaxConnLifetime = cfg.DBMaxConnLifetime
-	poolConfig.HealthCheckPeriod = 1 * time.Minute
-
-	connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	pc.MaxConns = c.DBMaxConns
+	pc.MinConns = c.DBMinConns
+	pc.MaxConnLifetime = c.DBMaxConnLifetime
+	pc.HealthCheckPeriod = time.Minute
+	cc, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-
-	pool, err := pgxpool.NewWithConfig(connectCtx, poolConfig)
-	if err != nil {
-		return nil, fmt.Errorf("create postgres pool: %w", err)
+	p, e := pgxpool.NewWithConfig(cc, pc)
+	if e != nil {
+		return nil, fmt.Errorf("create pool: %w", e)
 	}
-
-	if err := pool.Ping(connectCtx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ping postgres: %w", err)
+	if e = p.Ping(cc); e != nil {
+		p.Close()
+		return nil, fmt.Errorf("ping postgres: %w", e)
 	}
-
-	return pool, nil
+	return p, nil
 }

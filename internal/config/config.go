@@ -10,80 +10,65 @@ import (
 )
 
 type Config struct {
-	AppEnv           string
-	Port             string
-	DatabaseURL      string
-	DBMaxConns       int32
-	DBMinConns       int32
-	DBMaxConnLifetime time.Duration
-	DBHealthTimeout  time.Duration
+	AppEnv, Port, DatabaseURL, JWTSecret, WebOrigin                 string
+	StripeSecretKey, StripeWebhookSecret                            string
+	PlaidClientID, PlaidSecret, PlaidEncryptionKey, PlaidWebhookURL string
+	DBMaxConns, DBMinConns                                          int32
+	DBMaxConnLifetime, DBHealthTimeout                              time.Duration
 }
 
 func Load() (Config, error) {
-	// A missing .env is fine in Docker/production where variables are injected.
 	_ = godotenv.Load()
-
-	cfg := Config{
-		AppEnv:            getEnv("APP_ENV", "development"),
-		Port:              getEnv("PORT", "8080"),
-		DatabaseURL:       os.Getenv("DATABASE_URL"),
-		DBMaxConns:        10,
-		DBMinConns:        2,
-		DBMaxConnLifetime: 30 * time.Minute,
-		DBHealthTimeout:   3 * time.Second,
+	c := Config{AppEnv: get("APP_ENV", "development"), Port: get("PORT", "8080"), DatabaseURL: os.Getenv("DATABASE_URL"), JWTSecret: os.Getenv("JWT_SECRET"), WebOrigin: get("WEB_ORIGIN", "http://localhost:3000"), StripeSecretKey: os.Getenv("STRIPE_SECRET_KEY"), StripeWebhookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"), PlaidClientID: os.Getenv("PLAID_CLIENT_ID"), PlaidSecret: os.Getenv("PLAID_SECRET"), PlaidEncryptionKey: os.Getenv("PLAID_ENCRYPTION_KEY"), PlaidWebhookURL: os.Getenv("PLAID_WEBHOOK_URL"), DBMaxConns: 10, DBMinConns: 2, DBMaxConnLifetime: 30 * time.Minute, DBHealthTimeout: 3 * time.Second}
+	if c.DatabaseURL == "" {
+		return c, fmt.Errorf("DATABASE_URL is required")
 	}
-
-	if cfg.DatabaseURL == "" {
-		return Config{}, fmt.Errorf("DATABASE_URL is required")
+	if len(c.JWTSecret) < 32 {
+		return c, fmt.Errorf("JWT_SECRET must be at least 32 characters")
 	}
-
-	var err error
-	if cfg.DBMaxConns, err = int32Env("DB_MAX_CONNS", cfg.DBMaxConns); err != nil {
-		return Config{}, err
+	var e error
+	if c.DBMaxConns, e = intEnv("DB_MAX_CONNS", c.DBMaxConns); e != nil {
+		return c, e
 	}
-	if cfg.DBMinConns, err = int32Env("DB_MIN_CONNS", cfg.DBMinConns); err != nil {
-		return Config{}, err
+	if c.DBMinConns, e = intEnv("DB_MIN_CONNS", c.DBMinConns); e != nil {
+		return c, e
 	}
-	if cfg.DBMaxConnLifetime, err = durationEnv("DB_MAX_CONN_LIFETIME", cfg.DBMaxConnLifetime); err != nil {
-		return Config{}, err
+	if c.DBMaxConnLifetime, e = durEnv("DB_MAX_CONN_LIFETIME", c.DBMaxConnLifetime); e != nil {
+		return c, e
 	}
-	if cfg.DBHealthTimeout, err = durationEnv("DB_HEALTH_TIMEOUT", cfg.DBHealthTimeout); err != nil {
-		return Config{}, err
+	if c.DBHealthTimeout, e = durEnv("DB_HEALTH_TIMEOUT", c.DBHealthTimeout); e != nil {
+		return c, e
 	}
-	if cfg.DBMinConns < 0 || cfg.DBMaxConns < 1 || cfg.DBMinConns > cfg.DBMaxConns {
-		return Config{}, fmt.Errorf("invalid DB pool limits: min=%d max=%d", cfg.DBMinConns, cfg.DBMaxConns)
+	if c.DBMaxConns < 1 || c.DBMinConns < 0 || c.DBMinConns > c.DBMaxConns {
+		return c, fmt.Errorf("invalid database pool limits")
 	}
-
-	return cfg, nil
+	return c, nil
 }
-
-func getEnv(key, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
+func get(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
 	}
-	return fallback
+	return d
 }
-
-func int32Env(key string, fallback int32) (int32, error) {
-	value := os.Getenv(key)
-	if value == "" {
-		return fallback, nil
+func intEnv(k string, d int32) (int32, error) {
+	v := os.Getenv(k)
+	if v == "" {
+		return d, nil
 	}
-	n, err := strconv.ParseInt(value, 10, 32)
-	if err != nil {
-		return 0, fmt.Errorf("%s must be an integer: %w", key, err)
+	n, e := strconv.ParseInt(v, 10, 32)
+	if e != nil {
+		return 0, fmt.Errorf("%s: %w", k, e)
 	}
 	return int32(n), nil
 }
-
-func durationEnv(key string, fallback time.Duration) (time.Duration, error) {
-	value := os.Getenv(key)
-	if value == "" {
-		return fallback, nil
+func durEnv(k string, d time.Duration) (time.Duration, error) {
+	v := os.Getenv(k)
+	if v == "" {
+		return d, nil
 	}
-	d, err := time.ParseDuration(value)
-	if err != nil {
-		return 0, fmt.Errorf("%s must be a duration: %w", key, err)
+	n, e := time.ParseDuration(v)
+	if e != nil {
+		return 0, fmt.Errorf("%s: %w", k, e)
 	}
-	return d, nil
+	return n, nil
 }

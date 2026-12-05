@@ -1,9 +1,5 @@
-# Ledgerly frontend
+# Ledgerly web
 
-Scaffold with:
-```bash
-npx create-next-app@latest . --typescript --eslint --app --src-dir --use-npm
-npm run dev
-```
+Next.js app scaffold for the Ledgerly business finance dashboard. API-backed login and account screens are implemented in later phases.
 
-The frontend will consume the Go API at `http://localhost:8080` in local development.
+Run with `npm install` and `npm run dev`.

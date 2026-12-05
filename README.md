@@ -1,77 +1,86 @@
-# Ledgerly
+# Ledgerly — Financial operations platform
 
-Ledgerly is a trial-scope business banking and financial operations platform.
+Ledgerly is a simulated, ledger-driven business finance platform. It uses fictional data, USD integer cents, and sandbox integrations; it is not a bank and does not connect real financial accounts.
 
-## Stack
-- Go + Chi
-- PostgreSQL 16 + pgx
-- Next.js + TypeScript (frontend scaffold)
-- Docker Compose
-- golang-migrate
+## Current implementation status
 
-## Prerequisites
-- Docker Desktop / Docker Engine with Compose
-- Go 1.24+ (for local development)
-- Node.js 20+ (for the frontend)
+- Phases 1–7: Go/Chi API, PostgreSQL 16, immutable double-entry ledger, account ownership, card/payment lifecycles, Stripe test-mode funding, Plaid Sandbox import, and operations reconciliation/case audit workflows.
+- Owner UI: responsive API-backed dashboard, activity details, CSV statement, card lifecycle controls, payment tracking, Stripe Elements funding flow, and Plaid Link/import activity.
+- Operations UI: separate role-gated workspace with account and business views, searchable/paginated records, reconciliation, case resolution, webhook/external activity, and audit review.
+- Backend login and role enforcement are server-side. Owner account APIs verify business membership; operations APIs require the `ops` role.
+- Sandbox credentials and provider event verification remain operator setup work. See [roadmap](docs/roadmap.md) and [integration setup](docs/integrations.md).
 
-## Configure
+## Start
+
 ```bash
 cp .env.example .env
-```
-
-Replace `your-github-username` in `go.mod` and Go imports with your GitHub username before publishing. If you do, run `go mod tidy`.
-
-## Start backend and database
-```bash
 docker compose up --build
 ```
 
-Compose starts PostgreSQL, waits for its health check, applies migrations, then starts the API.
+## Register a fictional business owner
 
-Check:
 ```bash
-curl http://localhost:8080/healthz
-curl http://localhost:8080/readyz
+curl -X POST http://localhost:8080/api/v1/auth/register \
+ -H 'Content-Type: application/json' \
+ -d '{"email":"owner@example.test","password":"LedgerlyDemoPassword123!","full_name":"Alex Morgan","business_name":"Northstar Studio LLC"}'
 ```
 
-Expected responses: `ok` and `ready`.
+Copy the returned `access_token`.
 
-Stop:
+## Operations demo login
+
 ```bash
-docker compose down
+curl -X POST http://localhost:8080/api/v1/auth/ops-login \
+ -H 'Content-Type: application/json' \
+ -d '{"email":"ops@ledgerly.test","password":"LedgerlyOpsDemo2026!"}'
 ```
 
-Remove local database data (destructive):
+The operations login issues an `ops` JWT. Owner account routes reject operations tokens; `/api/v1/ops/*` requires the reviewer role.
+
+Open the Next.js dashboard at `http://localhost:3000`. Compose starts the production frontend and API together; for frontend development, use `cd frontend && npm run dev`. The sign-in page has separate owner registration/login and operations login entry points. The demo operations account is `ops@ledgerly.test` / `LedgerlyOpsDemo2026!`.
+
+## Plaid Sandbox import
+
+Set `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENCRYPTION_KEY` (base64-encoded 32-byte key), and optional `PLAID_WEBHOOK_URL` in `.env`. Plaid integration routes create Sandbox Link tokens, exchange the Link public token, and import external transactions. Plaid imports never fund or debit the Ledgerly ledger. No credentials are supplied, so live Sandbox verification remains outstanding.
+
+## Stripe sandbox funding
+
+Set `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` in `.env` using Stripe test-mode credentials. Create a PaymentIntent:
+
 ```bash
-docker compose down -v
+curl -X POST http://localhost:8080/api/v1/accounts/ACCOUNT_UUID/funding/stripe/payment-intents \
+ -H "Authorization: Bearer $TOKEN" \
+ -H "Idempotency-Key: stripe-fund-demo-001" \
+ -H "Content-Type: application/json" \
+ -d '{"amount_cents":50000}'
 ```
 
-## Run API locally (optional)
-Start only PostgreSQL and migrations:
-```bash
-docker compose up -d postgres
-docker compose run --rm migrate
-```
-Then:
-```bash
-go mod tidy
-go run ./cmd/api
-```
-Use the host `DATABASE_URL` from `.env.example` (`localhost:5432`).
+Confirm the returned `client_secret` using Stripe.js and a Stripe test payment method. Only a verified `payment_intent.succeeded` webhook credits the ledger. The webhook endpoint is `/api/v1/webhooks/stripe` and supports `payment_intent.succeeded` and `payment_intent.payment_failed`.
 
-## Frontend scaffold
+Stripe test credentials and a real test webhook have not been supplied or verified in this worktree.
+
+## List accounts
+
 ```bash
-npx create-next-app@latest frontend --typescript --eslint --app --src-dir --use-npm
-cd frontend
-npm run dev
+curl http://localhost:8080/api/v1/accounts -H "Authorization: Bearer $TOKEN"
 ```
-Open http://localhost:3000.
 
-## Phase 1 scope
-- PostgreSQL schema for users, businesses, memberships, accounts and ledger accounts.
-- Go configuration and PostgreSQL connection pool.
-- Health and readiness endpoints.
-- No real banking, card issuing, authentication or payment processing is enabled yet.
+## Simulate $500 funding (50,000 cents)
 
-## Security
-The credentials in `docker-compose.yml` are local development-only credentials. Never reuse them in production. Do not commit `.env` or sandbox secrets.
+```bash
+curl -X POST http://localhost:8080/api/v1/accounts/ACCOUNT_UUID/fund \
+ -H "Authorization: Bearer $TOKEN" \
+ -H "Idempotency-Key: initial-funding-001" \
+ -H "Content-Type: application/json" \
+ -d '{"amount_cents":50000}'
+```
+
+Retrying with the same key and payload returns the original journal. Reusing the key with a different request returns HTTP 409.
+
+## Financial assumptions and limitations
+
+- Registration atomically creates a user, business, owner membership, USD account, and customer liability ledger.
+- The demo funding endpoint is simulated; the separate Stripe PaymentIntent path uses test mode when configured. Neither moves real money.
+- Balances derive from immutable posted journal entries. The initial funding model debits platform bank cash and credits customer liability.
+- All money uses integer cents. Card events and outbound payment status changes are simulated. Plaid records are separate from the internal ledger; reconciliation matches exact cents, currency, and date and must be reviewed.
+- Development credentials are not for production.
