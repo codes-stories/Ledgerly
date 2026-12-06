@@ -23,9 +23,15 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Get("/businesses", h.businesses)
 	r.Get("/accounts", h.accounts)
 	r.Get("/transactions", h.transactions)
+	r.Get("/transactions/{transactionID}", h.transactionDetail)
 	r.Get("/cards", h.cards)
 	r.Get("/payments", h.payments)
+	r.Get("/payments/{paymentID}", h.opsPaymentDetail)
 	r.Get("/settlements", h.settlements)
+	r.Get("/users", h.users)
+	r.Get("/users/{userID}", h.userDetail)
+	r.Get("/users/{userID}/accounts", h.userAccounts)
+	r.Get("/users/{userID}/transactions", h.userTransactions)
 	r.Post("/settlements/{settlementID}/action", h.settlementAction)
 	r.Get("/tax-rules", h.taxRules)
 	r.Post("/tax-rules", h.configureTaxRule)
@@ -35,6 +41,21 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Get("/reconciliation/cases", h.cases)
 	r.Post("/reconciliation/cases/{caseID}/resolve", h.resolveCase)
 	r.Get("/audit", h.audit)
+}
+
+// opsPaymentDetail returns a single payment with its settlements, returns and
+// relationship records for operator review.
+func (h *Handler) opsPaymentDetail(w http.ResponseWriter, r *http.Request) {
+	detail, err := h.paymentDetail(r.Context(), chi.URLParam(r, "paymentID"))
+	if errors.Is(err, ErrNotFound) {
+		write(w, http.StatusNotFound, map[string]string{"error": "payment not found"})
+		return
+	}
+	if err != nil {
+		fail(w)
+		return
+	}
+	write(w, http.StatusOK, detail)
 }
 
 func (h *Handler) settlements(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +87,36 @@ func (h *Handler) settlements(w http.ResponseWriter, r *http.Request) {
 		fail(w)
 		return
 	}
-	write(w, http.StatusOK, map[string]any{"settlements": result})
+	// Receiver settlements: allocations made directly by the receiver against
+	// received payments (distinct from the legacy settlement_records queue).
+	receiverRows, err := h.db.Query(r.Context(), `SELECT s.id::text,p.id::text,p.reference,p.recipient_name,p.amount,p.currency,s.settlement_amount,s.returned_amount,s.tax_amount,s.fee_amount,s.status,s.settlement_reference,s.created_at,a.account_number
+		FROM settlements s JOIN payments p ON p.id=s.payment_id JOIN accounts a ON a.id=s.receiver_account_id
+		ORDER BY s.created_at DESC LIMIT 500`)
+	if err != nil {
+		fail(w)
+		return
+	}
+	defer receiverRows.Close()
+	receiverSettlements := []map[string]any{}
+	for receiverRows.Next() {
+		var id, paymentID, paymentRef, recipient, currency, status, settlementRef, account string
+		var paymentAmount, amount, returned, tax, fee int64
+		var created any
+		if err := receiverRows.Scan(&id, &paymentID, &paymentRef, &recipient, &paymentAmount, &currency, &amount, &returned, &tax, &fee, &status, &settlementRef, &created, &account); err != nil {
+			fail(w)
+			return
+		}
+		receiverSettlements = append(receiverSettlements, map[string]any{"id": id, "payment_id": paymentID, "payment_reference": paymentRef,
+			"recipient_name": recipient, "payment_amount_cents": paymentAmount, "currency": currency,
+			"settlement_amount_cents": amount, "returned_amount_cents": returned, "tax_cents": tax, "fee_cents": fee,
+			"status": status, "settlement_reference": settlementRef, "created_at": created, "account_number": maskAccountNumber(account),
+			"settlement_model": "retained_allocation"})
+	}
+	if receiverRows.Err() != nil {
+		fail(w)
+		return
+	}
+	write(w, http.StatusOK, map[string]any{"settlements": result, "receiver_settlements": receiverSettlements})
 }
 
 func (h *Handler) settlementAction(w http.ResponseWriter, r *http.Request) {
@@ -159,18 +209,18 @@ func (h *Handler) taxRules(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) configureTaxRule(w http.ResponseWriter, r *http.Request) {
 	uid, _ := middleware.UserID(r.Context())
 	var in struct {
-		JurisdictionCode string `json:"jurisdiction_code"`
-		JurisdictionName string `json:"jurisdiction_name"`
-		Currency string `json:"currency"`
-		JurisdictionEnabled bool `json:"jurisdiction_enabled"`
-		RuleKey string `json:"rule_key"`
-		TransactionType string `json:"transaction_type"`
-		TaxBasis string `json:"tax_basis"`
-		ValidFrom string `json:"valid_from"`
-		ValidTo string `json:"valid_to"`
-		RateBasisPoints int64 `json:"rate_basis_points"`
-		Components []taxpkg.Component `json:"components"`
-		RoundingMode string `json:"rounding_mode"`
+		JurisdictionCode    string             `json:"jurisdiction_code"`
+		JurisdictionName    string             `json:"jurisdiction_name"`
+		Currency            string             `json:"currency"`
+		JurisdictionEnabled bool               `json:"jurisdiction_enabled"`
+		RuleKey             string             `json:"rule_key"`
+		TransactionType     string             `json:"transaction_type"`
+		TaxBasis            string             `json:"tax_basis"`
+		ValidFrom           string             `json:"valid_from"`
+		ValidTo             string             `json:"valid_to"`
+		RateBasisPoints     int64              `json:"rate_basis_points"`
+		Components          []taxpkg.Component `json:"components"`
+		RoundingMode        string             `json:"rounding_mode"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&in) != nil {
 		write(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})

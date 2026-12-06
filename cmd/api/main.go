@@ -13,12 +13,14 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/your-github-username/ledgerly/internal/account"
 	"github.com/your-github-username/ledgerly/internal/auth"
 	beneficiarypkg "github.com/your-github-username/ledgerly/internal/beneficiary"
 	cardpkg "github.com/your-github-username/ledgerly/internal/card"
 	"github.com/your-github-username/ledgerly/internal/config"
 	dbpkg "github.com/your-github-username/ledgerly/internal/database"
+	flowpkg "github.com/your-github-username/ledgerly/internal/flow"
 	plaidpkg "github.com/your-github-username/ledgerly/internal/integrations/plaid"
 	integrationstatus "github.com/your-github-username/ledgerly/internal/integrations/status"
 	stripepkg "github.com/your-github-username/ledgerly/internal/integrations/stripe"
@@ -39,6 +41,32 @@ func main() {
 		log.Fatal(e)
 	}
 	defer db.Close()
+	r := buildRouter(cfg, db)
+	srv := &http.Server{Addr: ":" + cfg.Port, Handler: r, ReadHeaderTimeout: 5 * time.Second}
+	errs := make(chan error, 1)
+	go func() {
+		slog.Info("Ledgerly API listening", "port", cfg.Port, "environment", cfg.AppEnv)
+		errs <- srv.ListenAndServe()
+	}()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	select {
+	case e := <-errs:
+		if e != nil && !errors.Is(e, http.ErrServerClosed) {
+			log.Fatal(e)
+		}
+	case <-ctx.Done():
+	}
+	shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if e := srv.Shutdown(shut); e != nil {
+		slog.Error("HTTP server shutdown failed", "error", e)
+	}
+}
+
+// buildRouter assembles the full HTTP API so tests can exercise routing and
+// permission behavior without starting a server.
+func buildRouter(cfg config.Config, db *pgxpool.Pool) http.Handler {
 	r := chi.NewRouter()
 	r.Use(cors(cfg.WebOrigin))
 	r.Use(middleware.RequestID, middleware.RealIP, middleware.Recoverer, middleware.Timeout(15*time.Second), requestLogger)
@@ -62,17 +90,30 @@ func main() {
 	bh := beneficiarypkg.NewHandler(db)
 	ih := invoicepkg.NewHandler(db)
 	oh := ops.New(db)
+	fh := flowpkg.NewHandler(db)
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Route("/auth", ah.Routes)
 		api.Route("/webhooks", sh.WebhookRoutes)
+		// Invoices are mounted once: chi shares a route tree across groups, so
+		// the same pattern cannot be mounted twice. Owners may mutate; the
+		// operations role is restricted to GET by invoiceRoleAccess.
 		api.Group(func(p chi.Router) {
-			p.Use(authmw.Auth(cfg.JWTSecret), authmw.RequireRole("ops"))
-			p.Route("/ops", oh.Routes)
+			p.Use(authmw.Auth(cfg.JWTSecret), invoiceRoleAccess)
 			p.Route("/invoices", ih.Routes)
 		})
 		api.Group(func(p chi.Router) {
+			// OPERATIONS is strictly read-only: every non-GET request is
+			// rejected with HTTP 403 before any handler runs, including the
+			// legacy mutation routes which remain registered for a clear 403
+			// rather than a 404.
+			p.Use(authmw.Auth(cfg.JWTSecret), authmw.RequireRole("ops"), authmw.ReadOnly())
+			p.Route("/ops", func(opsRouter chi.Router) {
+				oh.Routes(opsRouter)
+				fh.OpsRoutes(opsRouter)
+			})
+		})
+		api.Group(func(p chi.Router) {
 			p.Use(authmw.Auth(cfg.JWTSecret), authmw.RequireRole("owner"))
-			p.Route("/invoices", ih.Routes)
 			p.Get("/integrations/status", integrationstatus.Handler(
 				cfg.StripeSecretKey, cfg.StripeWebhookSecret,
 				cfg.PlaidClientID, cfg.PlaidSecret, cfg.PlaidEncryptionKey,
@@ -85,29 +126,33 @@ func main() {
 				ih.OwnerRoutes(accounts)
 				sh.FundingRoutes(accounts)
 				phd.Routes(accounts)
+				fh.OwnerRoutes(accounts)
 			})
 		})
 	})
-	srv := &http.Server{Addr: ":" + cfg.Port, Handler: r, ReadHeaderTimeout: 5 * time.Second}
-	errs := make(chan error, 1)
-	go func() {
-		slog.Info("Ledgerly API listening", "port", cfg.Port, "environment", cfg.AppEnv)
-		errs <- srv.ListenAndServe()
-	}()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	select {
-	case e := <-errs:
-		if e != nil && !errors.Is(e, http.ErrServerClosed) {
-			log.Fatal(e)
+	return r
+}
+
+// invoiceRoleAccess allows owners to manage invoices while the operations
+// role may only read them, on a single shared route tree.
+func invoiceRoleAccess(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		owner := authmw.HasRole(r.Context(), "owner")
+		ops := authmw.HasRole(r.Context(), "ops")
+		if !owner && !ops {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+			return
 		}
-	case <-ctx.Done():
-	}
-	shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if e := srv.Shutdown(shut); e != nil {
-		slog.Error("HTTP server shutdown failed", "error", e)
-	}
+		if ops && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"operations access is read-only; financial mutations are forbidden"}`))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func requestLogger(next http.Handler) http.Handler {

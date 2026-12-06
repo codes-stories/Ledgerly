@@ -46,7 +46,7 @@ func TestOutboundPaymentReserveCompleteReturn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, name := range []string{"000001_init.up.sql", "000002_ledger.up.sql", "000003_user_roles.up.sql", "000004_cards.up.sql", "000005_payments.up.sql", "000006_stripe_funding.up.sql", "000007_plaid.up.sql", "000008_operations.up.sql", "000009_lifecycle_failures.up.sql", "000010_recipient_settlement_invoice.up.sql"} {
+	for _, name := range []string{"000001_init.up.sql", "000002_ledger.up.sql", "000003_user_roles.up.sql", "000004_cards.up.sql", "000005_payments.up.sql", "000006_stripe_funding.up.sql", "000007_plaid.up.sql", "000008_operations.up.sql", "000009_lifecycle_failures.up.sql", "000010_recipient_settlement_invoice.up.sql", "000011_receiver_settlement.up.sql"} {
 		sql, err := os.ReadFile("../../migrations/" + name)
 		if err != nil {
 			t.Fatal(err)

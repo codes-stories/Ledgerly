@@ -58,10 +58,13 @@ type Payment struct {
 	InvoiceReference   string     `json:"invoice_reference,omitempty"`
 	FailureReason      string     `json:"failure_reason,omitempty"`
 	CompletedAt        *time.Time `json:"completed_at,omitempty"`
-	CreatedAt          time.Time `json:"created_at"`
+	CreatedAt          time.Time  `json:"created_at"`
 	JournalTransaction string     `json:"journal_transaction_id,omitempty"`
 	ReturnJournal      string     `json:"return_journal_transaction_id,omitempty"`
 	ActiveHold         int64      `json:"active_hold_cents"`
+	SettledAmount      int64      `json:"settled_cents"`
+	ReturnedAmount     int64      `json:"returned_cents"`
+	SettlementStatus   string     `json:"settlement_status"`
 	Duplicate          bool       `json:"duplicate,omitempty"`
 }
 
@@ -237,10 +240,10 @@ func (s *Service) PreviewPayment(ctx context.Context, user, account, beneficiary
 // from the confirmation UUID so concurrent retries cannot create two payments.
 func (s *Service) ConfirmPayment(ctx context.Context, user, account, confirmationID string) (Payment, error) {
 	var out Payment
-	err := s.db.QueryRow(ctx, `SELECT p.id::text,p.account_id::text,p.reference,p.provider_reference,p.recipient_name,p.recipient_account_mask,p.amount,p.fee_amount,p.currency,p.status,p.purpose,COALESCE(p.invoice_reference,''),COALESCE(p.failure_reason,''),p.completed_at,p.created_at,COALESCE(p.journal_transaction_id::text,''),COALESCE(p.return_journal_transaction_id::text,''),COALESCE((SELECT SUM(h.amount) FROM account_holds h WHERE h.payment_id=p.id AND h.status='active'),0)::bigint
+	err := s.db.QueryRow(ctx, `SELECT p.id::text,p.account_id::text,p.reference,p.provider_reference,p.recipient_name,p.recipient_account_mask,p.amount,p.fee_amount,p.currency,p.status,p.purpose,COALESCE(p.invoice_reference,''),COALESCE(p.failure_reason,''),p.completed_at,p.created_at,COALESCE(p.journal_transaction_id::text,''),COALESCE(p.return_journal_transaction_id::text,''),p.settled_amount,p.returned_amount,p.settlement_status,COALESCE((SELECT SUM(h.amount) FROM account_holds h WHERE h.payment_id=p.id AND h.status='active'),0)::bigint
 		FROM payments p JOIN accounts a ON a.id=p.account_id JOIN business_members bm ON bm.business_id=a.business_id
 		WHERE p.payment_confirmation_id=$1::uuid AND p.account_id=$2::uuid AND bm.user_id=$3::uuid AND bm.role='owner'`, confirmationID, account, user).
-		Scan(&out.ID, &out.AccountID, &out.Reference, &out.ProviderReference, &out.RecipientName, &out.RecipientAccount, &out.Amount, &out.FeeAmount, &out.Currency, &out.Status, &out.Purpose, &out.InvoiceReference, &out.FailureReason, &out.CompletedAt, &out.CreatedAt, &out.JournalTransaction, &out.ReturnJournal, &out.ActiveHold)
+		Scan(&out.ID, &out.AccountID, &out.Reference, &out.ProviderReference, &out.RecipientName, &out.RecipientAccount, &out.Amount, &out.FeeAmount, &out.Currency, &out.Status, &out.Purpose, &out.InvoiceReference, &out.FailureReason, &out.CompletedAt, &out.CreatedAt, &out.JournalTransaction, &out.ReturnJournal, &out.SettledAmount, &out.ReturnedAmount, &out.SettlementStatus, &out.ActiveHold)
 	if err == nil {
 		out.Duplicate = true
 		return out, nil
@@ -279,7 +282,20 @@ func (s *Service) ConfirmPayment(ctx context.Context, user, account, confirmatio
 		_, _ = s.db.Exec(ctx, `UPDATE payment_confirmations SET status='awaiting_confirmation',confirmed_at=NULL WHERE id=$1::uuid AND status='confirmed' AND NOT EXISTS(SELECT 1 FROM payments WHERE payment_confirmation_id=$1::uuid)`, confirmationID)
 		return out, err
 	}
-	if _, err := s.db.Exec(ctx, `UPDATE payments SET payment_confirmation_id=$2::uuid,purpose=$3,invoice_reference=NULLIF($4,''),fee_amount=0 WHERE id=$1::uuid AND (payment_confirmation_id IS NULL OR payment_confirmation_id=$2::uuid)`, created.ID, confirmationID, purpose, invoiceReference); err != nil {
+	// Stamp the receiver linkage for internal Ledgerly beneficiaries so the
+	// completion journal credits the receiver and received payments are queryable.
+	var receiverUser, receiverAccount *string
+	if err := s.db.QueryRow(ctx, `SELECT b.ledgerly_user_id::text,
+		(SELECT a.id::text FROM accounts a JOIN business_members bm ON bm.business_id=a.business_id
+		 WHERE bm.user_id=b.ledgerly_user_id AND bm.role='owner' AND a.status='active' ORDER BY a.created_at LIMIT 1)
+		FROM beneficiaries b WHERE b.id=$1::uuid AND b.beneficiary_type='ledgerly' AND b.ledgerly_user_id IS NOT NULL`, beneficiaryID).
+		Scan(&receiverUser, &receiverAccount); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return out, err
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE payments SET payment_confirmation_id=$2::uuid,purpose=$3,invoice_reference=NULLIF($4,''),fee_amount=0,
+		receiver_user_id=$5::uuid,receiver_account_id=$6::uuid
+		WHERE id=$1::uuid AND (payment_confirmation_id IS NULL OR payment_confirmation_id=$2::uuid)`,
+		created.ID, confirmationID, purpose, invoiceReference, receiverUser, receiverAccount); err != nil {
 		return out, err
 	}
 	return s.GetOwnedPayment(ctx, user, account, created.ID, created.Duplicate)
@@ -298,10 +314,10 @@ func (s *Service) CancelConfirmation(ctx context.Context, user, account, confirm
 
 func (s *Service) GetOwnedPayment(ctx context.Context, user, account, paymentID string, duplicate bool) (Payment, error) {
 	var out Payment
-	err := s.db.QueryRow(ctx, `SELECT p.id::text,p.account_id::text,p.reference,p.provider_reference,p.recipient_name,p.recipient_account_mask,p.amount,p.fee_amount,p.currency,p.status,p.purpose,COALESCE(p.invoice_reference,''),COALESCE(p.failure_reason,''),p.completed_at,p.created_at,COALESCE(p.journal_transaction_id::text,''),COALESCE(p.return_journal_transaction_id::text,''),COALESCE((SELECT SUM(h.amount) FROM account_holds h WHERE h.payment_id=p.id AND h.status='active'),0)::bigint
+	err := s.db.QueryRow(ctx, `SELECT p.id::text,p.account_id::text,p.reference,p.provider_reference,p.recipient_name,p.recipient_account_mask,p.amount,p.fee_amount,p.currency,p.status,p.purpose,COALESCE(p.invoice_reference,''),COALESCE(p.failure_reason,''),p.completed_at,p.created_at,COALESCE(p.journal_transaction_id::text,''),COALESCE(p.return_journal_transaction_id::text,''),p.settled_amount,p.returned_amount,p.settlement_status,COALESCE((SELECT SUM(h.amount) FROM account_holds h WHERE h.payment_id=p.id AND h.status='active'),0)::bigint
 		FROM payments p JOIN accounts a ON a.id=p.account_id JOIN business_members bm ON bm.business_id=a.business_id
 		WHERE p.id=$1::uuid AND p.account_id=$2::uuid AND bm.user_id=$3::uuid AND bm.role='owner'`, paymentID, account, user).
-		Scan(&out.ID, &out.AccountID, &out.Reference, &out.ProviderReference, &out.RecipientName, &out.RecipientAccount, &out.Amount, &out.FeeAmount, &out.Currency, &out.Status, &out.Purpose, &out.InvoiceReference, &out.FailureReason, &out.CompletedAt, &out.CreatedAt, &out.JournalTransaction, &out.ReturnJournal, &out.ActiveHold)
+		Scan(&out.ID, &out.AccountID, &out.Reference, &out.ProviderReference, &out.RecipientName, &out.RecipientAccount, &out.Amount, &out.FeeAmount, &out.Currency, &out.Status, &out.Purpose, &out.InvoiceReference, &out.FailureReason, &out.CompletedAt, &out.CreatedAt, &out.JournalTransaction, &out.ReturnJournal, &out.SettledAmount, &out.ReturnedAmount, &out.SettlementStatus, &out.ActiveHold)
 	out.Duplicate = duplicate
 	return out, err
 }
@@ -353,20 +369,45 @@ func (s *Service) changeStatus(ctx context.Context, user, account, paymentID, ev
 	if (status == "completed" && out.Status != "pending") || (status == "failed" && out.Status != "pending") || (status == "returned" && out.Status != "completed") {
 		return out, ErrInvalidState
 	}
+	if status == "returned" {
+		// A payment with recorded settlement or return history cannot be wholly
+		// reversed by the provider; the original record must stay consistent.
+		var processed int64
+		if err := tx.QueryRow(ctx, `SELECT settled_amount+returned_amount FROM payments WHERE id=$1::uuid`, paymentID).Scan(&processed); err != nil {
+			return out, err
+		}
+		if processed > 0 {
+			return out, ErrInvalidState
+		}
+	}
 	var journalID string
 	if status == "completed" || status == "failed" {
 		if _, err := tx.Exec(ctx, `UPDATE account_holds SET status='released',released_at=NOW() WHERE payment_id=$1::uuid AND status='active'`, paymentID); err != nil {
 			return out, err
 		}
 	}
+	var receiverAccount *string
+	if status == "completed" || status == "returned" {
+		if err := tx.QueryRow(ctx, `SELECT receiver_account_id::text FROM payments WHERE id=$1::uuid`, paymentID).Scan(&receiverAccount); err != nil {
+			return out, err
+		}
+	}
 	if status == "completed" {
-		journalID, err = postPaymentJournal(ctx, tx, account, out.Amount, "outbound_payment", "Simulated outbound payment to "+out.RecipientName, false)
+		if receiverAccount != nil {
+			journalID, err = postAccountTransferJournal(ctx, tx, account, *receiverAccount, out.Amount, "outbound_payment", "Internal payment to "+out.RecipientName)
+		} else {
+			journalID, err = postPaymentJournal(ctx, tx, account, out.Amount, "outbound_payment", "Simulated outbound payment to "+out.RecipientName, false)
+		}
 		if err != nil {
 			return out, err
 		}
 		out.JournalTransaction, out.Status = journalID, "completed"
 	} else if status == "returned" {
-		journalID, err = postPaymentJournal(ctx, tx, account, out.Amount, "payment_return", "Return of simulated payment "+out.Reference, true)
+		if receiverAccount != nil {
+			journalID, err = postAccountTransferJournal(ctx, tx, *receiverAccount, account, out.Amount, "payment_return", "Return of payment "+out.Reference)
+		} else {
+			journalID, err = postPaymentJournal(ctx, tx, account, out.Amount, "payment_return", "Return of simulated payment "+out.Reference, true)
+		}
 		if err != nil {
 			return out, err
 		}
@@ -406,7 +447,7 @@ func (s *Service) changeStatus(ctx context.Context, user, account, paymentID, ev
 
 func (s *Service) List(ctx context.Context, user, account string) ([]Payment, error) {
 	rows, err := s.db.Query(ctx, `SELECT p.id::text,p.account_id::text,p.reference,p.provider_reference,p.recipient_name,p.recipient_account_mask,p.amount,p.fee_amount,p.currency,p.status,p.purpose,COALESCE(p.invoice_reference,''),COALESCE(p.failure_reason,''),p.completed_at,p.created_at,
-		COALESCE(p.journal_transaction_id::text,''),COALESCE(p.return_journal_transaction_id::text,''),
+		COALESCE(p.journal_transaction_id::text,''),COALESCE(p.return_journal_transaction_id::text,''),p.settled_amount,p.returned_amount,p.settlement_status,
 		COALESCE((SELECT SUM(h.amount) FROM account_holds h WHERE h.payment_id=p.id AND h.status='active'),0)::bigint
 		FROM payments p JOIN accounts a ON a.id=p.account_id JOIN business_members bm ON bm.business_id=a.business_id
 		WHERE p.account_id=$1::uuid AND bm.user_id=$2::uuid AND bm.role='owner' ORDER BY p.created_at DESC LIMIT 100`, account, user)
@@ -417,7 +458,7 @@ func (s *Service) List(ctx context.Context, user, account string) ([]Payment, er
 	out := []Payment{}
 	for rows.Next() {
 		var item Payment
-		if err := rows.Scan(&item.ID, &item.AccountID, &item.Reference, &item.ProviderReference, &item.RecipientName, &item.RecipientAccount, &item.Amount, &item.FeeAmount, &item.Currency, &item.Status, &item.Purpose, &item.InvoiceReference, &item.FailureReason, &item.CompletedAt, &item.CreatedAt, &item.JournalTransaction, &item.ReturnJournal, &item.ActiveHold); err != nil {
+		if err := rows.Scan(&item.ID, &item.AccountID, &item.Reference, &item.ProviderReference, &item.RecipientName, &item.RecipientAccount, &item.Amount, &item.FeeAmount, &item.Currency, &item.Status, &item.Purpose, &item.InvoiceReference, &item.FailureReason, &item.CompletedAt, &item.CreatedAt, &item.JournalTransaction, &item.ReturnJournal, &item.SettledAmount, &item.ReturnedAmount, &item.SettlementStatus, &item.ActiveHold); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -428,9 +469,9 @@ func (s *Service) List(ctx context.Context, user, account string) ([]Payment, er
 func scanPayment(ctx context.Context, tx pgx.Tx, id string) (Payment, error) {
 	var out Payment
 	err := tx.QueryRow(ctx, `SELECT p.id::text,p.account_id::text,p.reference,p.provider_reference,p.recipient_name,p.recipient_account_mask,p.amount,p.currency,p.status,
-		COALESCE(p.journal_transaction_id::text,''),COALESCE(p.return_journal_transaction_id::text,''),
+		COALESCE(p.journal_transaction_id::text,''),COALESCE(p.return_journal_transaction_id::text,''),p.settled_amount,p.returned_amount,p.settlement_status,
 		COALESCE((SELECT SUM(h.amount) FROM account_holds h WHERE h.payment_id=p.id AND h.status='active'),0)::bigint
-		FROM payments p WHERE p.id=$1::uuid`, id).Scan(&out.ID, &out.AccountID, &out.Reference, &out.ProviderReference, &out.RecipientName, &out.RecipientAccount, &out.Amount, &out.Currency, &out.Status, &out.JournalTransaction, &out.ReturnJournal, &out.ActiveHold)
+		FROM payments p WHERE p.id=$1::uuid`, id).Scan(&out.ID, &out.AccountID, &out.Reference, &out.ProviderReference, &out.RecipientName, &out.RecipientAccount, &out.Amount, &out.Currency, &out.Status, &out.JournalTransaction, &out.ReturnJournal, &out.SettledAmount, &out.ReturnedAmount, &out.SettlementStatus, &out.ActiveHold)
 	return out, err
 }
 
@@ -438,9 +479,9 @@ func eventReplay(ctx context.Context, tx pgx.Tx, eventID, eventType, hash string
 	var out Payment
 	var oldType, oldHash string
 	err := tx.QueryRow(ctx, `SELECT p.id::text,p.account_id::text,p.reference,p.provider_reference,p.recipient_name,p.recipient_account_mask,p.amount,p.currency,p.status,
-		COALESCE(p.journal_transaction_id::text,''),COALESCE(p.return_journal_transaction_id::text,''),pe.event_type,pe.request_hash
+		COALESCE(p.journal_transaction_id::text,''),COALESCE(p.return_journal_transaction_id::text,''),p.settled_amount,p.returned_amount,p.settlement_status,pe.event_type,pe.request_hash
 		FROM payment_events pe JOIN payments p ON p.id=pe.payment_id WHERE pe.provider_event_id=$1`, eventID).
-		Scan(&out.ID, &out.AccountID, &out.Reference, &out.ProviderReference, &out.RecipientName, &out.RecipientAccount, &out.Amount, &out.Currency, &out.Status, &out.JournalTransaction, &out.ReturnJournal, &oldType, &oldHash)
+		Scan(&out.ID, &out.AccountID, &out.Reference, &out.ProviderReference, &out.RecipientName, &out.RecipientAccount, &out.Amount, &out.Currency, &out.Status, &out.JournalTransaction, &out.ReturnJournal, &out.SettledAmount, &out.ReturnedAmount, &out.SettlementStatus, &oldType, &oldHash)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return out, false, nil
 	}
@@ -478,6 +519,37 @@ func postPaymentJournal(ctx context.Context, tx pgx.Tx, account string, amount i
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO journal_entries(journal_transaction_id,ledger_account_id,direction,amount,currency)
 		VALUES($1::uuid,$2::uuid,'debit',$3,'USD'),($1::uuid,$4::uuid,'credit',$3,'USD')`, jid, debit, amount, credit); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE journal_transactions SET status='posted' WHERE id=$1::uuid`, jid); err != nil {
+		return "", err
+	}
+	return jid, nil
+}
+
+// postAccountTransferJournal moves funds between two customer liability
+// accounts: it debits fromAccount and credits toAccount. Money never leaves
+// the platform ledger, so no system cash account is touched.
+func postAccountTransferJournal(ctx context.Context, tx pgx.Tx, fromAccount, toAccount string, amount int64, kind, description string) (string, error) {
+	if amount <= 0 {
+		return "", fmt.Errorf("transfer amount must be positive")
+	}
+	var fromLedger, toLedger, jid string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM ledger_accounts WHERE account_id=$1::uuid AND account_type='liability'`, fromAccount).Scan(&fromLedger); err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM ledger_accounts WHERE account_id=$1::uuid AND account_type='liability'`, toAccount).Scan(&toLedger); err != nil {
+		return "", err
+	}
+	ref, err := newReference("JRN")
+	if err != nil {
+		return "", err
+	}
+	if err := tx.QueryRow(ctx, `INSERT INTO journal_transactions(reference,transaction_type,description,status) VALUES($1,$2,$3,'draft') RETURNING id::text`, ref, kind, description).Scan(&jid); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO journal_entries(journal_transaction_id,ledger_account_id,direction,amount,currency)
+		VALUES($1::uuid,$2::uuid,'debit',$3,'USD'),($1::uuid,$4::uuid,'credit',$3,'USD')`, jid, fromLedger, amount, toLedger); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE journal_transactions SET status='posted' WHERE id=$1::uuid`, jid); err != nil {

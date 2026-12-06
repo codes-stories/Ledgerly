@@ -3,6 +3,7 @@
 import { FormEvent, useEffect, useState } from 'react';
 import Link from 'next/link';
 import IntegrationsPanel from './integrations-panel';
+import { FlowSection } from './financial-flow';
 import { Account, APIRequest, DataTable, EmptyState, JsonRow, money, Notice, PageHeading, Panel, shortDate, StateBadge, StatCards, useApiObject, useApiRows, WorkspaceFrame, dollarsToCents } from './components';
 
 type Balance = { ledger_balance_cents: number; active_holds_cents: number; available_balance_cents: number; currency: string };
@@ -40,6 +41,9 @@ function OwnerScreen({ screen, path, account, request, onError }: { screen: stri
   if (screen === 'cards') return <Cards account={account} request={request} onError={onError} />;
   if (screen === 'payments') return <Payments account={account} request={request} onError={onError} />;
   if (screen === 'payment-detail') return <PaymentDetails account={account} path={path} request={request} />;
+  if (screen === 'received') return <ReceivedPayments account={account} request={request} />;
+  if (screen === 'received-detail') return <ReceivedDetail account={account} path={path} request={request} onError={onError} />;
+  if (screen === 'flow') return <AccountFlow account={account} request={request} />;
   if (screen === 'statement') return <Statement account={account} request={request} />;
   if (screen === 'connections') return <IntegrationsPanel accountID={account.id} request={request} onRefresh={async () => {}} />;
   return <Overview account={account} request={request} />;
@@ -120,6 +124,7 @@ function TransactionDetails({ account, path, request }: { account: Account; path
       <Notice message={resource.error} error />
       {resource.loading ? <p className="muted">Loading transaction…</p> : row ? <dl className="detail-list"><dt>Amount</dt><dd>{row.direction === 'debit' ? '−' : '+'}{money(Number(row.amount_cents), String(row.currency || account.currency))}</dd><dt>Transaction type</dt><dd>{String(row.transaction_type).replaceAll('_', ' ')}</dd><dt>Reference</dt><dd className="mono">{String(row.reference)}</dd><dt>Status</dt><dd><StateBadge value="posted" /></dd><dt>Posted</dt><dd>{shortDate(row.created_at)}</dd><dt>Direction</dt><dd>{String(row.direction)}</dd></dl> : <EmptyState title="Transaction not found" detail={resource.error || 'This transaction may not belong to your account.'} />}
     </Panel>
+    {id && <FlowSection request={request} path={`/api/v1/accounts/${account.id}/transactions/${encodeURIComponent(id)}/flow`} title="Transaction flow" description="The journal entry in context: related payments, settlements and returns." />}
   </>;
 }
 
@@ -289,7 +294,125 @@ function PaymentDetails({ account, path, request }: { account: Account; path: st
   return <><Link className="back-link" href="/business/payments">← Back to payments</Link><Panel title={payment ? String(payment.recipient_name) : 'Payment details'} description="Outbound payment status and linked references">
     <Notice message={resource.error} error />
     {resource.loading ? <p className="muted">Loading payment…</p> : payment ? <><dl className="detail-list"><dt>Transaction ID</dt><dd className="mono">{String(payment.id)}</dd><dt>Recipient</dt><dd>{String(payment.recipient_name)}</dd><dt>Account ending</dt><dd>{String(payment.recipient_account_mask)}</dd><dt>Amount</dt><dd>{money(Number(payment.amount_cents), String(payment.currency || account.currency))}</dd><dt>Fees</dt><dd>{money(Number(payment.fee_cents || 0), String(payment.currency || account.currency))}</dd><dt>Total debit</dt><dd>{money(Number(payment.amount_cents) + Number(payment.fee_cents || 0), String(payment.currency || account.currency))}</dd><dt>Purpose</dt><dd>{String(payment.purpose || '—')}</dd><dt>Invoice reference</dt><dd>{String(payment.invoice_reference || '—')}</dd><dt>Status</dt><dd><StateBadge value={payment.status} /></dd><dt>Reference</dt><dd className="mono">{String(payment.reference)}</dd><dt>Provider</dt><dd>Internal simulator</dd><dt>Created</dt><dd>{shortDate(payment.created_at)}</dd><dt>Completed</dt><dd>{shortDate(payment.completed_at)}</dd><dt>Failure / return details</dt><dd>{String(payment.failure_reason || '—')}</dd><dt>Reserved funds</dt><dd>{money(Number(payment.active_hold_cents || 0), String(payment.currency || account.currency))}</dd></dl><button className="secondary compact" onClick={() => downloadPaymentReceipt(payment)}>Download receipt</button></> : <EmptyState title="Payment not found" detail="This payment may not belong to your account." />}
-  </Panel></>;
+  </Panel>
+  {id && <FlowSection request={request} path={`/api/v1/accounts/${account.id}/payments/${encodeURIComponent(id)}/flow`} title="Payment flow" description="This payment's route through the ledger, including any settlement or return." />}
+  </>;
+}
+
+function ReceivedPayments({ account, request }: { account: Account; request: APIRequest }) {
+  const received = useApiRows(request, `/api/v1/accounts/${account.id}/payments/received`, 'payments');
+  return <Panel title="Received payments" description="Completed payments into this account. As the receiver you decide how each remainder is settled." count={received.rows.length}>
+    <Notice message={received.error} error />
+    <DataTable rows={received.rows} columns={[
+      { key: 'sender_name', label: 'Sender', render: (row) => <b>{String(row.sender_name || 'Unknown sender')}{row.sender_business ? <small>{String(row.sender_business)}</small> : null}</b> },
+      { key: 'reference', label: 'Reference', render: (row) => <Link className="detail-trigger" href={`/business/received/${row.id}`}>{String(row.reference)}</Link> },
+      { key: 'amount_cents', label: 'Received', render: (row) => money(Number(row.amount_cents), String(row.currency || account.currency)) },
+      { key: 'settled_cents', label: 'Settled', render: (row) => money(Number(row.settled_cents), String(row.currency || account.currency)) },
+      { key: 'returned_cents', label: 'Returned', render: (row) => money(Number(row.returned_cents), String(row.currency || account.currency)) },
+      { key: 'remaining_eligible_cents', label: 'Remaining', render: (row) => <b>{money(Number(row.remaining_eligible_cents), String(row.currency || account.currency))}</b> },
+      { key: 'payment_status', label: 'Payment', render: (row) => <StateBadge value={row.payment_status} /> },
+      { key: 'settlement_status', label: 'Settlement', render: (row) => <StateBadge value={row.settlement_status} /> },
+      { key: 'completed_at', label: 'Completed', render: (row) => shortDate(row.completed_at) },
+      { key: 'actions', label: '', render: (row) => <Link className="detail-trigger" href={`/business/received/${row.id}`}>Review &amp; settle</Link> },
+    ]} emptyTitle="No received payments yet" emptyDetail="Completed incoming payments will appear here with their settlement options." />
+  </Panel>;
+}
+
+function ReceivedDetail({ account, path, request, onError }: { account: Account; path: string; request: APIRequest; onError: (value: string) => void }) {
+  const id = path.split('/').filter(Boolean).at(-1) || '';
+  const detail = useApiObject<JsonRow>(request, id ? `/api/v1/accounts/${account.id}/payments/${encodeURIComponent(id)}/settlement` : '');
+  const [preview, setPreview] = useState<JsonRow | null>(null);
+  const [pendingBody, setPendingBody] = useState<Record<string, number> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [localError, setLocalError] = useState('');
+  const data = detail.data;
+  const payment = (data?.payment || null) as JsonRow | null;
+  const settlements = Array.isArray(data?.settlements) ? data?.settlements as JsonRow[] : [];
+  const returns = Array.isArray(data?.returns) ? data?.returns as JsonRow[] : [];
+  const currency = String(payment?.currency || account.currency);
+  const remaining = Number(data?.remaining_eligible_cents ?? 0);
+  const startPreview = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    setBusy(true); setLocalError(''); setMessage('');
+    try {
+      const body: Record<string, number> = { settlement_amount_cents: dollarsToCents(String(values.get('settlement_amount'))) };
+      const returnRaw = String(values.get('return_amount') || '').trim();
+      if (returnRaw) body.return_amount_cents = dollarsToCents(returnRaw);
+      const result = await request(`/api/v1/accounts/${account.id}/payments/${encodeURIComponent(id)}/settlements/preview`, { method: 'POST', body: JSON.stringify(body) });
+      setPendingBody(body);
+      setPreview(result);
+    } catch (cause) { const detail = (cause as Error).message; setLocalError(detail); onError(detail); }
+    finally { setBusy(false); }
+  };
+  const confirmSettlement = async () => {
+    if (!pendingBody || busy) return;
+    setBusy(true); setLocalError('');
+    try {
+      await request(`/api/v1/accounts/${account.id}/payments/${encodeURIComponent(id)}/settlements`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': `settle-${crypto.randomUUID()}` },
+        body: JSON.stringify(pendingBody),
+      });
+      setPreview(null); setPendingBody(null);
+      setMessage('Settlement recorded. The remainder was returned to the sender with a compensating journal entry.');
+      detail.reload();
+    } catch (cause) { const detailError = (cause as Error).message; setLocalError(detailError); onError(detailError); }
+    finally { setBusy(false); }
+  };
+  return <>
+    <Link className="back-link" href="/business/received">← Back to received payments</Link>
+    <Notice message={detail.error || localError} error /><Notice message={message} />
+    {detail.loading && !data ? <p className="muted">Loading received payment…</p> : !data || !payment ? <EmptyState title="Received payment not found" detail="This payment may not belong to your account." /> : <>
+      <div className="settlement-breakdown">
+        <article><span>Original received</span><strong>{money(Number(data.original_received_cents), currency)}</strong><small>{String(payment.reference)}</small></article>
+        <article><span>Settled so far</span><strong>{money(Number(data.total_settled_cents), currency)}</strong><small>{settlements.length} settlement{settlements.length === 1 ? '' : 's'} recorded</small></article>
+        <article><span>Returned to sender</span><strong>{money(Number(data.total_returned_cents), currency)}</strong><small>{returns.length} compensating return{returns.length === 1 ? '' : 's'}</small></article>
+        <article><span>Remaining eligible</span><strong>{money(remaining, currency)}</strong><small>{money(Number(data.unsettled_balance_cents), currency)} unsettled balance</small></article>
+      </div>
+      <Panel title="Receiver settlement decision" description="Settlement never re-debits your account: funds you already hold are allocated, and the unsettled remainder is returned to the sender.">
+        {remaining > 0 ? <form className="settlement-form" onSubmit={startPreview}>
+          <label>Settlement amount (USD)<input name="settlement_amount" inputMode="decimal" required placeholder="80.00" /></label>
+          <label>Return to sender now (optional, USD)<input name="return_amount" inputMode="decimal" placeholder="Leave blank to return nothing yet" /></label>
+          <button className="primary" disabled={busy}>{busy ? 'Checking…' : 'Preview settlement'}</button>
+          <p className="muted" style={{ gridColumn: '1 / -1' }}>{String(data.tax_applicable ? `Tax applies: ${String(data.tax_reason)}` : `No configured tax rule applies — ${String(data.tax_reason || 'recorded as zero')}`)} · {String(data.fee_reason || 'No fees apply')}</p>
+        </form> : <p className="notice">This payment is fully settled or returned — no eligible remainder remains.</p>}
+        <div className="table-wrap"><table><thead><tr><th>Settlement reference</th><th>Settled</th><th>Returned</th><th>Tax</th><th>Fee</th><th>Status</th><th>Recorded</th></tr></thead><tbody>
+          {settlements.map((row) => <tr key={String(row.id)}><td className="mono">{String(row.settlement_reference)}</td><td>{money(Number(row.settlement_amount_cents), String(row.currency || currency))}</td><td>{money(Number(row.returned_cents), String(row.currency || currency))}</td><td>{money(Number(row.tax_cents), String(row.currency || currency))}</td><td>{money(Number(row.fee_cents), String(row.currency || currency))}</td><td><StateBadge value={row.status} /></td><td>{shortDate(row.created_at)}</td></tr>)}
+          {!settlements.length && <tr><td colSpan={7}><span className="muted">No settlements recorded yet.</span></td></tr>}
+        </tbody></table></div>
+        <div className="table-wrap" style={{ marginTop: 14 }}><table><thead><tr><th>Return reference</th><th>Amount</th><th>Journal</th><th>Recorded</th></tr></thead><tbody>
+          {returns.map((row) => <tr key={String(row.id)}><td className="mono">{String(row.reference)}</td><td>{money(Number(row.amount_cents), String(row.currency || currency))}</td><td className="mono">{String(row.journal_transaction_id)}</td><td>{shortDate(row.created_at)}</td></tr>)}
+          {!returns.length && <tr><td colSpan={4}><span className="muted">No returns recorded yet.</span></td></tr>}
+        </tbody></table></div>
+      </Panel>
+      <FlowSection request={request} path={`/api/v1/accounts/${account.id}/payments/${encodeURIComponent(id)}/flow`} title="Payment flow" description="How this payment connected to your account, its settlement allocations and any returns." />
+      {preview && <div className="modal-backdrop" role="presentation"><section className="panel confirmation-modal" role="dialog" aria-modal="true" aria-labelledby="settlement-preview-title">
+        <p className="eyebrow">Receiver · Settlement preview</p><h2 id="settlement-preview-title">Confirm this settlement</h2>
+        <p className="muted">Your account is not debited again. The settlement allocates funds you already hold; any return posts a compensating journal to the sender.</p>
+        <dl className="detail-list">
+          <dt>Payment reference</dt><dd className="mono">{String(preview.payment_reference)}</dd>
+          <dt>Sender</dt><dd>{String(preview.sender_name)}{preview.sender_business ? ` · ${String(preview.sender_business)}` : ''}</dd>
+          <dt>Eligible remaining</dt><dd>{money(Number(preview.eligible_remaining_cents), String(preview.currency))}</dd>
+          <dt>Settlement now</dt><dd><b>{money(Number(preview.settlement_amount_cents), String(preview.currency))}</b></dd>
+          <dt>Return to sender</dt><dd>{money(Number(preview.return_amount_cents), String(preview.currency))}</dd>
+          <dt>Total accounted</dt><dd>{money(Number(preview.total_accounted_cents), String(preview.currency))}</dd>
+          <dt>Remaining after</dt><dd>{money(Number(preview.remaining_after_cents), String(preview.currency))}</dd>
+          <dt>Fees</dt><dd>{money(Number(preview.fee_total_cents), String(preview.currency))} · {String(preview.fee_reason || 'no fee applies')}</dd>
+          <dt>Tax</dt><dd>{money(Number(preview.tax_total_cents), String(preview.currency))} · {String(preview.tax_reason || 'no tax applies')}</dd>
+          <dt>Net settlement</dt><dd><b>{money(Number(preview.net_settlement_amount_cents), String(preview.currency))}</b></dd>
+          <dt>Settlement model</dt><dd>{String(preview.settlement_model)}</dd>
+        </dl>
+        <p className="notice">{String(preview.note)}</p>
+        <div className="confirmation-actions"><button className="secondary" disabled={busy} onClick={() => { setPreview(null); setPendingBody(null); }}>Cancel</button><button className="primary" disabled={busy} onClick={confirmSettlement}>{busy ? 'Recording…' : 'Confirm settlement'}</button></div>
+      </section></div>}
+    </>}
+  </>;
+}
+
+function AccountFlow({ account, request }: { account: Account; request: APIRequest }) {
+  return <FlowSection request={request} path={`/api/v1/accounts/${account.id}/financial-flow`} title="Account financial flow" description="How funds arrived, settled, returned and left this account. Read-only visualization of persisted records." />;
 }
 
 function Statement({ account, request }: { account: Account; request: APIRequest }) {
@@ -316,6 +439,9 @@ function ownerScreen(path: string) {
   if (path === '/business/cards') return { key: 'cards', title: 'Card management', description: 'Review card events, holds, settlements, and reversals.' };
   if (path.startsWith('/business/payments/')) return { key: 'payment-detail', title: 'Payment details', description: 'Inspect recipient, status, reserved amount, and payment references.' };
   if (path === '/business/payments') return { key: 'payments', title: 'Payments', description: 'Create and track outbound payments through the internal simulator.' };
+  if (path.startsWith('/business/received/')) return { key: 'received-detail', title: 'Received payment', description: 'Review settlement history and decide how the remainder is settled.' };
+  if (path === '/business/received') return { key: 'received', title: 'Received payments', description: 'Incoming completed payments and your settlement decisions.' };
+  if (path === '/business/flow') return { key: 'flow', title: 'Financial flow', description: 'Read-only visualization of how money moved through your account.' };
   if (path === '/business/statement') return { key: 'statement', title: 'Account statement', description: 'Review and download posted account activity.' };
   if (path === '/business/connections') return { key: 'connections', title: 'Sandbox connections', description: 'Configure test funding and import external bank activity.' };
   return { key: 'overview', title: 'Business overview', description: 'Your available funds and recent account activity.' };

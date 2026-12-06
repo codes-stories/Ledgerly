@@ -1,7 +1,8 @@
 'use client';
 
-import { FormEvent, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import Link from 'next/link';
+import { FlowSection } from './financial-flow';
 import { APIRequest, DataTable, EmptyState, JsonRow, money, Notice, PageHeading, Panel, shortDate, StateBadge, StatCards, useApiObject, useApiRows, WorkspaceFrame } from './components';
 
 export default function OperationsPages({ path, request, onLogout }: { path: string; request: APIRequest; onLogout: () => void }) {
@@ -13,6 +14,8 @@ export default function OperationsPages({ path, request, onLogout }: { path: str
 }
 
 function OperationsScreen({ screen, path, request }: { screen: string; path: string; request: APIRequest }) {
+  if (screen === 'users') return <UsersExplorer request={request} />;
+  if (screen === 'user-detail') return <UserDetail path={path} request={request} />;
   if (screen === 'businesses') return <Businesses path={path} request={request} />;
   if (screen === 'accounts') return <Accounts path={path} request={request} />;
   if (screen === 'transactions') return <Transactions path={path} request={request} />;
@@ -24,6 +27,81 @@ function OperationsScreen({ screen, path, request }: { screen: string; path: str
   if (screen === 'external') return <ExternalTransactions path={path} request={request} />;
   if (screen === 'audit') return <Audit request={request} />;
   return <Overview request={request} />;
+}
+
+function UsersExplorer({ request }: { request: APIRequest }) {
+  const [query, setQuery] = useState('');
+  const [submitted, setSubmitted] = useState('');
+  const resource = useApiRows(request, `/api/v1/ops/users?q=${encodeURIComponent(submitted)}`, 'users');
+  return <Panel title="User financial explorer" description="Search by email, name, business, account number, payment reference or journal reference. Account numbers are masked." count={resource.rows.length}>
+    <Notice message={resource.error} error />
+    <form className="ops-toolbar" onSubmit={(event) => { event.preventDefault(); setSubmitted(query.trim()); }}>
+      <input aria-label="Search users" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search users, accounts, payments, journals…" />
+      <button className="secondary compact" type="submit">Search</button>
+      {submitted && <button className="text-button" type="button" onClick={() => { setQuery(''); setSubmitted(''); }}>Clear</button>}
+    </form>
+    <DataTable rows={resource.rows} columns={[
+      { key: 'email', label: 'User', render: (row) => <Link className="detail-trigger" href={`/operations/users/${row.user_id}`}>{String(row.email)}</Link> },
+      { key: 'full_name', label: 'Name' }, { key: 'role', label: 'Role', render: (row) => <StateBadge value={row.role} /> },
+      { key: 'business_name', label: 'Business' },
+      { key: 'account_number', label: 'Account', render: (row) => <span className="mono">{String(row.account_number || '—')}</span> },
+      { key: 'created_at', label: 'Created', render: (row) => shortDate(row.created_at) },
+      { key: 'actions', label: '', render: (row) => <Link className="detail-trigger" href={`/operations/users/${row.user_id}`}>Open explorer</Link> },
+    ]} emptyTitle="No users found" emptyDetail="Adjust the search query, or clear it to list every user." />
+  </Panel>;
+}
+
+function UserDetail({ path, request }: { path: string; request: APIRequest }) {
+  const id = path.split('/').filter(Boolean).at(-1) || '';
+  const detail = useApiObject<JsonRow>(request, id ? `/api/v1/ops/users/${encodeURIComponent(id)}` : '');
+  const accounts = useApiRows(request, id ? `/api/v1/ops/users/${encodeURIComponent(id)}/accounts` : '', 'accounts');
+  const history = useApiRows(request, id ? `/api/v1/ops/users/${encodeURIComponent(id)}/transactions` : '', 'transactions');
+  const user = (detail.data?.user || null) as JsonRow | null;
+  const businesses = Array.isArray(detail.data?.businesses) ? detail.data?.businesses as JsonRow[] : [];
+  const totals = (detail.data?.totals || null) as Record<string, number> | null;
+  return <>
+    <Link className="back-link" href="/operations/users">← Back to user search</Link>
+    <Notice message={detail.error || accounts.error || history.error} error />
+    {detail.loading && !user ? <p className="muted">Loading user…</p> : !user ? <EmptyState title="User not found" detail="No user matches this ID." /> : <>
+      <Panel title={String(user.full_name)} description="Identity, businesses and lifetime totals derived from persisted records.">
+        <dl className="detail-list"><dt>User ID</dt><dd className="mono">{String(user.user_id)}</dd><dt>Email</dt><dd>{String(user.email)}</dd><dt>Role</dt><dd><StateBadge value={user.role} /></dd><dt>Created</dt><dd>{shortDate(user.created_at)}</dd></dl>
+        <div className="table-wrap" style={{ marginTop: 12 }}><table><thead><tr><th>Business</th><th>Legal name</th><th>Status</th></tr></thead><tbody>
+          {businesses.map((row) => <tr key={String(row.business_id)}><td><b>{String(row.display_name)}</b></td><td>{String(row.legal_name)}</td><td><StateBadge value={row.status} /></td></tr>)}
+          {!businesses.length && <tr><td colSpan={3}><span className="muted">No businesses linked.</span></td></tr>}
+        </tbody></table></div>
+      </Panel>
+      {totals && <StatCards items={[
+        { label: 'Incoming', value: money(Number(totals.total_incoming_cents), 'USD'), note: 'Completed payments received', primary: true },
+        { label: 'Outgoing', value: money(Number(totals.total_outgoing_cents), 'USD'), note: 'Completed payments sent' },
+        { label: 'Settled', value: money(Number(totals.total_settled_cents), 'USD'), note: 'Receiver settlements' },
+        { label: 'Returned to senders', value: money(Number(totals.total_returned_to_senders_cents), 'USD'), note: 'Compensating returns' },
+        { label: 'Tax recorded', value: money(Number(totals.total_tax_cents), 'USD'), note: 'Tax components' },
+        { label: 'Fees recorded', value: money(Number(totals.total_fee_cents), 'USD'), note: 'Fee components' },
+      ]} />}
+      <Panel title="Accounts" description="Masked account numbers with backend-calculated balances." count={accounts.rows.length}>
+        <DataTable rows={accounts.rows} columns={[
+          { key: 'business_name', label: 'Business' },
+          { key: 'account_number', label: 'Account', render: (row) => <span className="mono">{String(row.account_number)}</span> },
+          { key: 'ledger_balance_cents', label: 'Ledger', render: (row) => money(Number(row.ledger_balance_cents), String(row.currency || 'USD')) },
+          { key: 'active_holds_cents', label: 'Holds', render: (row) => money(Number(row.active_holds_cents), String(row.currency || 'USD')) },
+          { key: 'available_balance_cents', label: 'Available', render: (row) => <b>{money(Number(row.available_balance_cents), String(row.currency || 'USD'))}</b> },
+          { key: 'status', label: 'Status', render: (row) => <StateBadge value={row.status} /> },
+        ]} emptyTitle="No accounts" emptyDetail="Accounts owned by this user will appear here." />
+      </Panel>
+      <Panel title="Unified transaction history" description="Journal, payment, settlement, return and card records in one timeline." count={history.rows.length}>
+        <SearchTable rows={history.rows} columns={[
+          { key: 'created_at', label: 'When', render: (row) => shortDate(row.created_at) },
+          { key: 'record_type', label: 'Record', render: (row) => <StateBadge value={row.record_type} /> },
+          { key: 'reference', label: 'Reference', render: (row) => <span className="mono">{String(row.reference || '—')}</span> },
+          { key: 'description', label: 'Description' },
+          { key: 'direction', label: 'Direction', render: (row) => row.direction ? String(row.direction) : '—' },
+          { key: 'amount_cents', label: 'Amount', render: (row) => row.amount_cents ? money(Number(row.amount_cents), String(row.currency || 'USD')) : '—' },
+          { key: 'status', label: 'Status', render: (row) => row.status ? <StateBadge value={row.status} /> : '—' },
+        ]} emptyTitle="No records" emptyDetail="Financial records linked to this user's accounts will appear here." />
+      </Panel>
+      <FlowSection request={request} path={`/api/v1/ops/users/${encodeURIComponent(id)}/financial-flow`} title="User financial flow" description="Read-only visualization of this user's accounts, payments, settlements and returns." />
+    </>}
+  </>;
 }
 
 function Overview({ request }: { request: APIRequest }) {
@@ -89,10 +167,10 @@ function Accounts({ path, request }: { path: string; request: APIRequest }) {
 function Transactions({ path, request }: { path: string; request: APIRequest }) {
   const resource = useApiRows(request, '/api/v1/ops/transactions', 'transactions');
   const id = path.split('/').filter(Boolean).at(-1);
-  const rows = id && id !== 'transactions' ? resource.rows.filter((row) => String(row.id) === id) : resource.rows;
+  if (id && id !== 'transactions') return <OpsTransactionDetail id={id} request={request} />;
   return <Panel title="All posted transactions" description="Each journal is balanced and linked to a reference and account." count={resource.rows.length}>
     <Notice message={resource.error} error />
-    <SearchTable rows={rows} columns={[
+    <SearchTable rows={resource.rows} columns={[
       { key: 'created_at', label: 'Posted', render: (row) => shortDate(row.created_at) },
       { key: 'description', label: 'Description', render: (row) => <Link className="detail-trigger" href={`/operations/transactions/${row.id}`}>{String(row.description)}</Link> }, { key: 'reference', label: 'Reference' },
       { key: 'transaction_type', label: 'Type', render: (row) => String(row.transaction_type).replaceAll('_', ' ') },
@@ -102,6 +180,39 @@ function Transactions({ path, request }: { path: string; request: APIRequest }) 
       { key: 'status', label: 'Status', render: (row) => <StateBadge value={row.status} /> },
     ]} emptyTitle="No posted journals" emptyDetail="Financial postings from all businesses will appear here." />
   </Panel>;
+}
+
+function OpsTransactionDetail({ id, request }: { id: string; request: APIRequest }) {
+  const detail = useApiObject<JsonRow>(request, `/api/v1/ops/transactions/${encodeURIComponent(id)}`);
+  const tx = (detail.data?.transaction || null) as JsonRow | null;
+  const entries = Array.isArray(detail.data?.entries) ? detail.data?.entries as JsonRow[] : [];
+  const related = (detail.data?.related || null) as JsonRow | null;
+  const history = Array.isArray(detail.data?.history) ? detail.data?.history as JsonRow[] : [];
+  const relationships = Array.isArray(detail.data?.relationships) ? detail.data?.relationships as JsonRow[] : [];
+  return <>
+    <Link className="back-link" href="/operations/transactions">← Back to transactions</Link>
+    <Notice message={detail.error} error />
+    {detail.loading && !tx ? <p className="muted">Loading transaction…</p> : !tx ? <EmptyState title="Transaction not found" detail="No journal matches this ID." /> : <>
+      <Panel title={String(tx.description)} description="Balanced journal with entries, linked records and persisted relationships.">
+        <dl className="detail-list"><dt>Reference</dt><dd className="mono">{String(tx.reference)}</dd><dt>Type</dt><dd>{String(tx.transaction_type).replaceAll('_', ' ')}</dd><dt>Status</dt><dd><StateBadge value={tx.status} /></dd><dt>Debits</dt><dd>{money(Number(tx.debit_cents), 'USD')}</dd><dt>Credits</dt><dd>{money(Number(tx.credit_cents), 'USD')}</dd><dt>Posted</dt><dd>{shortDate(tx.posted_at || tx.created_at)}</dd></dl>
+        <div className="table-wrap" style={{ marginTop: 12 }}><table><thead><tr><th>Ledger account</th><th>Type</th><th>Account</th><th>Direction</th><th className="right">Amount</th></tr></thead><tbody>
+          {entries.map((row) => <tr key={String(row.entry_id)}><td><b>{String(row.ledger_account_name)}</b><small className="mono">{String(row.ledger_account_code)}</small></td><td>{String(row.account_type)}</td><td className="mono">{String(row.account_number || '—')}</td><td>{String(row.direction)}</td><td className="right"><span className={`amount ${row.direction === 'debit' ? 'debit' : 'credit'}`}>{money(Number(row.amount_cents), String(row.currency || 'USD'))}</span></td></tr>)}
+        </tbody></table></div>
+        {related && <div className="detail-list" style={{ marginTop: 14 }}>
+          {related.payment ? <><dt>Related payment</dt><dd className="mono">{String((related.payment as JsonRow).reference)} · <StateBadge value={(related.payment as JsonRow).status} /></dd></> : null}
+          {related.return ? <><dt>Related return</dt><dd className="mono">{String((related.return as JsonRow).reference)} · {money(Number((related.return as JsonRow).amount_cents), String((related.return as JsonRow).currency || 'USD'))}</dd></> : null}
+          {related.settlement ? <><dt>Related settlement</dt><dd className="mono">{String((related.settlement as JsonRow).settlement_reference)} · {money(Number((related.settlement as JsonRow).settlement_amount_cents), String((related.settlement as JsonRow).currency || 'USD'))}</dd></> : null}
+        </div>}
+        {history.length > 0 && <div className="table-wrap" style={{ marginTop: 14 }}><table><thead><tr><th>Payment event</th><th>Event ID</th><th>Recorded</th></tr></thead><tbody>
+          {history.map((row) => <tr key={String(row.event_id)}><td><StateBadge value={row.event_type} /></td><td className="mono">{String(row.event_id)}</td><td>{shortDate(row.created_at)}</td></tr>)}
+        </tbody></table></div>}
+        {relationships.length > 0 && <div className="table-wrap" style={{ marginTop: 14 }}><table><thead><tr><th>Relationship</th><th>Source</th><th>Target</th><th>Recorded</th></tr></thead><tbody>
+          {relationships.map((row, index) => <tr key={`${String(row.source_id)}-${String(row.target_id)}-${index}`}><td>{String(row.relationship).replaceAll('_', ' ')}</td><td className="mono">{String(row.source_type)} {String(row.source_id).slice(0, 8)}</td><td className="mono">{String(row.target_type)} {String(row.target_id).slice(0, 8)}</td><td>{shortDate(row.created_at)}</td></tr>)}
+        </tbody></table></div>}
+      </Panel>
+      <FlowSection request={request} path={`/api/v1/ops/transactions/${encodeURIComponent(id)}/flow`} title="Transaction flow" description="This journal in context — related payments, settlements and returns." />
+    </>}
+  </>;
 }
 
 function Cards({ path, request }: { path: string; request: APIRequest }) {
@@ -123,78 +234,98 @@ function Cards({ path, request }: { path: string; request: APIRequest }) {
 function Payments({ path, request }: { path: string; request: APIRequest }) {
   const resource = useApiRows(request, '/api/v1/ops/payments', 'payments');
   const settlements = useApiRows(request, '/api/v1/ops/settlements', 'settlements');
+  const receiverSettlements = useApiRows(request, '/api/v1/ops/settlements', 'receiver_settlements');
   const id = path.split('/').filter(Boolean).at(-1);
-  const rows = id && id !== 'payments' ? resource.rows.filter((row) => String(row.id) === id) : resource.rows;
-  return <><Panel title={id && id !== 'payments' ? 'Payment details' : 'Payment monitoring'} description="Internal simulator status and associated journal references." count={resource.rows.length}>
+  if (id && id !== 'payments') return <OpsPaymentDetail id={id} request={request} />;
+  return <><Panel title="Payment monitoring" description="Internal simulator status and associated journal references." count={resource.rows.length}>
     <Notice message={resource.error} error />
-    <SearchTable rows={rows} columns={[
+    <SearchTable rows={resource.rows} columns={[
       { key: 'created_at', label: 'Created', render: (row) => shortDate(row.created_at) }, { key: 'business_name', label: 'Business' },
       { key: 'recipient_name', label: 'Recipient', render: (row) => <Link className="detail-trigger" href={`/operations/payments/${row.id}`}>{String(row.recipient_name)}</Link> }, { key: 'reference', label: 'Payment reference' },
       { key: 'amount_cents', label: 'Amount', render: (row) => money(Number(row.amount_cents), String(row.currency || 'USD')) },
       { key: 'status', label: 'Status', render: (row) => <StateBadge value={row.status} /> },
       { key: 'journal_transaction_id', label: 'Journal ID', render: (row) => <span className="mono">{String(row.journal_transaction_id || '—')}</span> },
     ]} emptyTitle="No payments" emptyDetail="Outgoing payments will appear here." />
-  </Panel><SettlementQueue resource={settlements} request={request} /></>;
+  </Panel><SettlementQueue resource={settlements} /><ReceiverSettlements resource={receiverSettlements} /></>;
 }
 
-function SettlementQueue({ resource, request }: { resource: ReturnType<typeof useApiRows>; request: APIRequest }) {
+function ReceiverSettlements({ resource }: { resource: ReturnType<typeof useApiRows> }) {
+  return <Panel title="Receiver settlements" description="Allocations receivers made against received payments (retained-allocation model). Read-only." count={resource.rows.length}>
+    <Notice message={resource.error} error />
+    <DataTable rows={resource.rows} columns={[
+      { key: 'created_at', label: 'Recorded', render: (row) => shortDate(row.created_at) },
+      { key: 'payment_reference', label: 'Payment', render: (row) => <Link className="detail-trigger" href={`/operations/payments/${row.payment_id}`}>{String(row.payment_reference)}</Link> },
+      { key: 'recipient_name', label: 'Recipient' },
+      { key: 'settlement_amount_cents', label: 'Settled', render: (row) => money(Number(row.settlement_amount_cents), String(row.currency || 'USD')) },
+      { key: 'returned_amount_cents', label: 'Returned', render: (row) => money(Number(row.returned_amount_cents), String(row.currency || 'USD')) },
+      { key: 'tax_cents', label: 'Tax', render: (row) => money(Number(row.tax_cents), String(row.currency || 'USD')) },
+      { key: 'fee_cents', label: 'Fee', render: (row) => money(Number(row.fee_cents), String(row.currency || 'USD')) },
+      { key: 'status', label: 'Status', render: (row) => <StateBadge value={row.status} /> },
+      { key: 'settlement_reference', label: 'Settlement reference', render: (row) => <span className="mono">{String(row.settlement_reference)}</span> },
+      { key: 'account_number', label: 'Receiver account', render: (row) => <span className="mono">{String(row.account_number)}</span> },
+    ]} emptyTitle="No receiver settlements" emptyDetail="Receiver settlement allocations will appear here." />
+  </Panel>;
+}
+
+function OpsPaymentDetail({ id, request }: { id: string; request: APIRequest }) {
+  const detail = useApiObject<JsonRow>(request, `/api/v1/ops/payments/${encodeURIComponent(id)}`);
+  const payment = (detail.data?.payment || null) as JsonRow | null;
+  const settlements = Array.isArray(detail.data?.settlements) ? detail.data?.settlements as JsonRow[] : [];
+  const returns = Array.isArray(detail.data?.returns) ? detail.data?.returns as JsonRow[] : [];
+  const relationships = Array.isArray(detail.data?.relationships) ? detail.data?.relationships as JsonRow[] : [];
+  return <>
+    <Link className="back-link" href="/operations/payments">← Back to payments</Link>
+    <Notice message={detail.error} error />
+    {detail.loading && !payment ? <p className="muted">Loading payment…</p> : !payment ? <EmptyState title="Payment not found" detail="No payment matches this ID." /> : <>
+      <Panel title={String(payment.reference)} description="Payment record with settlement history, returns and persisted relationships.">
+        <dl className="detail-list"><dt>Status</dt><dd><StateBadge value={payment.status} /></dd><dt>Amount</dt><dd>{money(Number(payment.amount_cents), String(payment.currency || 'USD'))}</dd><dt>Settled</dt><dd>{money(Number(payment.settled_cents), String(payment.currency || 'USD'))}</dd><dt>Returned</dt><dd>{money(Number(payment.returned_cents), String(payment.currency || 'USD'))}</dd><dt>Sender</dt><dd>{String(payment.sender_name)} · <span className="mono">{String(payment.sender_account_number || '—')}</span></dd><dt>Recipient</dt><dd>{String(payment.recipient_name)} · <span className="mono">{String(payment.recipient_account_number || '—')}</span></dd><dt>Description</dt><dd>{String(payment.description || '—')}</dd><dt>Created</dt><dd>{shortDate(payment.created_at)}</dd><dt>Completed</dt><dd>{shortDate(payment.completed_at)}</dd></dl>
+        <div className="table-wrap" style={{ marginTop: 12 }}><table><thead><tr><th>Settlement reference</th><th>Settled</th><th>Returned</th><th>Tax</th><th>Fee</th><th>Status</th><th>Recorded</th></tr></thead><tbody>
+          {settlements.map((row) => <tr key={String(row.id)}><td className="mono">{String(row.settlement_reference)}</td><td>{money(Number(row.settlement_amount_cents), String(row.currency || 'USD'))}</td><td>{money(Number(row.returned_amount_cents), String(row.currency || 'USD'))}</td><td>{money(Number(row.tax_total_cents), String(row.currency || 'USD'))}</td><td>{money(Number(row.fee_total_cents), String(row.currency || 'USD'))}</td><td><StateBadge value={row.status} /></td><td>{shortDate(row.created_at)}</td></tr>)}
+          {!settlements.length && <tr><td colSpan={7}><span className="muted">No receiver settlements for this payment.</span></td></tr>}
+        </tbody></table></div>
+        <div className="table-wrap" style={{ marginTop: 14 }}><table><thead><tr><th>Return reference</th><th>Amount</th><th>Journal</th><th>Recorded</th></tr></thead><tbody>
+          {returns.map((row) => <tr key={String(row.id)}><td className="mono">{String(row.reference)}</td><td>{money(Number(row.amount_cents), String(row.currency || 'USD'))}</td><td className="mono">{String(row.journal_transaction_id)}</td><td>{shortDate(row.created_at)}</td></tr>)}
+          {!returns.length && <tr><td colSpan={4}><span className="muted">No returns for this payment.</span></td></tr>}
+        </tbody></table></div>
+        {relationships.length > 0 && <div className="table-wrap" style={{ marginTop: 14 }}><table><thead><tr><th>Relationship</th><th>Source</th><th>Target</th><th>Recorded</th></tr></thead><tbody>
+          {relationships.map((row, index) => <tr key={`${String(row.source_id)}-${String(row.target_id)}-${index}`}><td>{String(row.relationship).replaceAll('_', ' ')}</td><td className="mono">{String(row.source_type)} {String(row.source_id).slice(0, 8)}</td><td className="mono">{String(row.target_type)} {String(row.target_id).slice(0, 8)}</td><td>{shortDate(row.created_at)}</td></tr>)}
+        </tbody></table></div>}
+      </Panel>
+      <FlowSection request={request} path={`/api/v1/ops/payments/${encodeURIComponent(id)}/flow`} title="Payment flow" description="This payment across sender, receiver, settlement, return and journal records." />
+    </>}
+  </>;
+}
+
+function SettlementQueue({ resource }: { resource: ReturnType<typeof useApiRows> }) {
   const [selected, setSelected] = useState<JsonRow | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!selected) return;
-    const values = new FormData(event.currentTarget);
-    const submittedAction = String((event.nativeEvent as SubmitEvent).submitter ? ((event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement).value : '');
-    if (!['approve', 'reject', 'hold', 'request_information'].includes(submittedAction)) return;
-    setBusy(true); setError(''); setNotice('');
-    try {
-      const response = await request(`/api/v1/ops/settlements/${selected.id}/action`, { method: 'POST', body: JSON.stringify({ action: submittedAction, reason: String(values.get('reason')), evidence_reference: String(values.get('evidence')) }) });
-      setNotice(String(response.note || `Settlement ${submittedAction.replaceAll('_', ' ')} recorded.`)); setSelected(null); resource.reload();
-    } catch (cause) { setError((cause as Error).message); }
-    finally { setBusy(false); }
-  };
-  return <><Notice message={resource.error || error} error /><Notice message={notice} /><Panel title="Settlement review queue" description="Operator decisions are recorded for the payment. Approvals do not prove that external funds settled." count={resource.rows.filter((row) => ['pending_review', 'on_hold', 'information_requested'].includes(String(row.status))).length}>
+  return <><Notice message={resource.error} error /><Panel title="Settlement review queue" description="Read-only review of simulated settlements. Operations cannot approve or reject from this workspace." count={resource.rows.filter((row) => ['pending_review', 'on_hold', 'information_requested'].includes(String(row.status))).length}>
     <SearchTable rows={resource.rows} columns={[
       { key: 'created_at', label: 'Created', render: (row) => shortDate(row.created_at) }, { key: 'business_name', label: 'Sender business' },
       { key: 'payment_reference', label: 'Payment reference', render: (row) => <span className="mono">{String(row.payment_reference)}</span> },
       { key: 'recipient_name', label: 'Recipient' },
       { key: 'settlement_amount_cents', label: 'Settlement amount', render: (row) => money(Number(row.settlement_amount_cents), String(row.currency || 'USD')) },
       { key: 'status', label: 'Review status', render: (row) => <StateBadge value={row.status} /> },
-      { key: 'actions', label: 'Review', render: (row) => ['pending_review', 'on_hold', 'information_requested'].includes(String(row.status)) ? <button className="text-button" onClick={() => { setSelected(row); setError(''); }}>Review details</button> : String(row.action_reason || 'Reviewed') },
-    ]} emptyTitle="No settlements to review" emptyDetail="Completed simulated payments appear here for an operations decision." />
+      { key: 'actions', label: 'Details', render: (row) => <button className="text-button" onClick={() => setSelected(row)}>View details</button> },
+    ]} emptyTitle="No settlements to review" emptyDetail="Completed simulated payments appear here for read-only inspection." />
   </Panel>
   {selected && <div className="modal-backdrop" role="presentation"><section className="panel confirmation-modal" role="dialog" aria-modal="true" aria-labelledby="settlement-title">
-    <p className="eyebrow">Operations · Settlement review</p><h2 id="settlement-title">Review settlement details</h2>
-    <p className="notice">{String(selected.settlement_type)}. A Ledgerly review decision is not external bank settlement evidence.</p>
-    <dl className="detail-list"><dt>Payment reference</dt><dd className="mono">{String(selected.payment_reference)}</dd><dt>Sender</dt><dd>{String(selected.business_name)} · {String(selected.account_number)}</dd><dt>Recipient</dt><dd>{String(selected.recipient_name)} · {String(selected.recipient_account_mask)}</dd><dt>Original status</dt><dd><StateBadge value={selected.payment_status} /></dd><dt>Purpose</dt><dd>{String(selected.purpose || '—')}</dd><dt>Payment amount</dt><dd>{money(Number(selected.amount_cents), String(selected.currency || 'USD'))}</dd><dt>Settlement amount</dt><dd>{money(Number(selected.settlement_amount_cents), String(selected.currency || 'USD'))}</dd><dt>Transaction fees</dt><dd>{money(Number(selected.fee_cents), String(selected.currency || 'USD'))}</dd><dt>Taxable amount</dt><dd>{money(Number(selected.taxable_amount_cents || 0), String(selected.currency || 'USD'))}</dd><dt>Tax breakdown</dt><dd>{Array.isArray(selected.tax_components) && selected.tax_components.length ? JSON.stringify(selected.tax_components) : 'No configured tax applied'}</dd><dt>Total settlement</dt><dd>{money(Number(selected.settlement_amount_cents) - Number(selected.fee_cents) + Number(selected.tax_cents), String(selected.currency || 'USD'))}</dd><dt>Settlement date</dt><dd>{shortDate(selected.reviewed_at || selected.created_at)}</dd><dt>Settlement reference</dt><dd className="mono">{String(selected.settlement_reference)}</dd><dt>Provider reference</dt><dd className="mono">{String(selected.settlement_provider_reference || selected.provider_reference || '—')}</dd><dt>Supporting invoice</dt><dd>{String(selected.supporting_invoice || 'Not attached')}</dd><dt>Evidence</dt><dd>{String(selected.evidence_reference || 'Not attached')}</dd></dl>
-    <form onSubmit={submit} className="settlement-action-form"><label>Reviewer reason<input name="reason" minLength={3} maxLength={2000} required placeholder="Record what you checked and why" /></label><label>Evidence reference<input name="evidence" maxLength={300} placeholder="Bank/provider record ID; required to approve" /></label>
-      <div className="confirmation-actions"><button type="button" className="secondary" disabled={busy} onClick={() => setSelected(null)}>Cancel</button><button type="submit" value="hold" className="secondary" disabled={busy}>Put on hold</button><button type="submit" value="request_information" className="secondary" disabled={busy}>Request information</button><button type="submit" value="reject" className="secondary" disabled={busy}>Reject</button><button type="submit" value="approve" className="primary" disabled={busy}>{busy ? 'Saving…' : 'Confirm settlement review'}</button></div>
-      {error && <p className="inline-error" role="alert">{error}</p>}
-    </form>
+    <p className="eyebrow">Operations · Settlement record</p><h2 id="settlement-title">Settlement details</h2>
+    <p className="notice">{String(selected.settlement_type)}. Review is read-only; a Ledgerly record is not external bank settlement evidence.</p>
+    <dl className="detail-list"><dt>Payment reference</dt><dd className="mono">{String(selected.payment_reference)}</dd><dt>Sender</dt><dd>{String(selected.business_name)} · {String(selected.account_number)}</dd><dt>Recipient</dt><dd>{String(selected.recipient_name)} · {String(selected.recipient_account_mask)}</dd><dt>Original status</dt><dd><StateBadge value={selected.payment_status} /></dd><dt>Purpose</dt><dd>{String(selected.purpose || '—')}</dd><dt>Payment amount</dt><dd>{money(Number(selected.amount_cents), String(selected.currency || 'USD'))}</dd><dt>Settlement amount</dt><dd>{money(Number(selected.settlement_amount_cents), String(selected.currency || 'USD'))}</dd><dt>Transaction fees</dt><dd>{money(Number(selected.fee_cents), String(selected.currency || 'USD'))}</dd><dt>Taxable amount</dt><dd>{money(Number(selected.taxable_amount_cents || 0), String(selected.currency || 'USD'))}</dd><dt>Tax breakdown</dt><dd>{Array.isArray(selected.tax_components) && selected.tax_components.length ? JSON.stringify(selected.tax_components) : 'No configured tax applied'}</dd><dt>Total settlement</dt><dd>{money(Number(selected.settlement_amount_cents) - Number(selected.fee_cents) + Number(selected.tax_cents), String(selected.currency || 'USD'))}</dd><dt>Settlement date</dt><dd>{shortDate(selected.reviewed_at || selected.created_at)}</dd><dt>Settlement reference</dt><dd className="mono">{String(selected.settlement_reference)}</dd><dt>Provider reference</dt><dd className="mono">{String(selected.settlement_provider_reference || selected.provider_reference || '—')}</dd><dt>Supporting invoice</dt><dd>{String(selected.supporting_invoice || 'Not attached')}</dd><dt>Evidence</dt><dd>{String(selected.evidence_reference || 'Not attached')}</dd><dt>Reviewer reason</dt><dd>{String(selected.action_reason || 'Not yet reviewed')}</dd></dl>
+    <div className="confirmation-actions"><button type="button" className="secondary" onClick={() => setSelected(null)}>Close</button></div>
   </section></div>}
   </>;
 }
 
 function Reconciliation({ request }: { request: APIRequest }) {
   const cases = useApiRows(request, '/api/v1/ops/reconciliation/cases', 'cases');
-  const [notice, setNotice] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const run = async () => {
-    setBusy(true); setError(''); setNotice('');
-    try { const result = await request('/api/v1/ops/reconciliation/runs', { method: 'POST', body: '{}' }); setNotice(`Run complete. ${String(result.findings ?? 0)} findings created.`); cases.reload(); }
-    catch (cause) { setError((cause as Error).message); }
-    finally { setBusy(false); }
-  };
   return <>
-    <Notice message={cases.error || error} error /><Notice message={notice} />
-    <Panel title="Reconciliation runs" description="Compare imported external activity to posted internal ledger transactions." action={<button className="primary compact" disabled={busy} onClick={run}>{busy ? 'Running…' : 'Run reconciliation'}</button>}>
+    <Notice message={cases.error} error />
+    <Panel title="Reconciliation runs" description="Compare imported external activity to posted internal ledger transactions. Read-only for the operations role.">
       <div className="reconcile-banner"><div><b>Matching criteria</b><small>Amount in cents, currency, transaction date and status. Findings are review candidates; they never edit ledger records.</small></div></div>
       <div className="balance-grid ops-metrics"><article className="metric-card"><span>Open findings</span><strong>{cases.rows.filter((row) => row.status !== 'resolved').length}</strong></article><article className="metric-card"><span>Resolved findings</span><strong>{cases.rows.filter((row) => row.status === 'resolved').length}</strong></article></div>
     </Panel>
-    <CasesTable rows={cases.rows} request={request} reload={cases.reload} />
+    <CasesTable rows={cases.rows} />
   </>;
 }
 
@@ -202,29 +333,16 @@ function Investigations({ path, request }: { path: string; request: APIRequest }
   const cases = useApiRows(request, '/api/v1/ops/reconciliation/cases', 'cases');
   const id = path.split('/').filter(Boolean).at(-1);
   const rows = id && id !== 'investigations' ? cases.rows.filter((row) => String(row.id) === id) : cases.rows.filter((row) => row.status !== 'resolved');
-  return <><Notice message={cases.error} error /><Panel title={id && id !== 'investigations' ? 'Investigation details' : 'Open investigation queue'} description="Resolve every finding with reviewer notes; ledger corrections require a separate compensating entry." count={rows.length}><CasesTable rows={rows} request={request} reload={cases.reload} /></Panel></>;
+  return <><Notice message={cases.error} error /><Panel title={id && id !== 'investigations' ? 'Investigation details' : 'Open investigation queue'} description="Findings are read-only for the operations role; ledger corrections require a compensating entry." count={rows.length}><CasesTable rows={rows} /></Panel></>;
 }
 
-function CasesTable({ rows, request, reload }: { rows: JsonRow[]; request: APIRequest; reload: () => void }) {
+function CasesTable({ rows }: { rows: JsonRow[] }) {
   return <SearchTable rows={rows} columns={[
     { key: 'discrepancy_type', label: 'Finding', render: (row) => <StateBadge value={row.discrepancy_type} /> },
     { key: 'business_name', label: 'Business' }, { key: 'summary', label: 'Investigation note' },
     { key: 'status', label: 'Status', render: (row) => <StateBadge value={row.status} /> },
-    { key: 'actions', label: 'Reviewer action', render: (row) => row.status === 'resolved' ? String(row.resolution_notes || 'Resolved') : <ResolveCase row={row} request={request} reload={reload} /> },
-  ]} emptyTitle="No findings" emptyDetail="Run reconciliation after importing external transactions." />;
-}
-
-function ResolveCase({ row, request, reload }: { row: JsonRow; request: APIRequest; reload: () => void }) {
-  const [notes, setNotes] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const resolve = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault(); setBusy(true); setError('');
-    try { await request(`/api/v1/ops/reconciliation/cases/${row.id}/resolve`, { method: 'POST', body: JSON.stringify({ notes }) }); setNotes(''); reload(); }
-    catch (cause) { setError((cause as Error).message); }
-    finally { setBusy(false); }
-  };
-  return <form className="resolve-form" onSubmit={resolve}><input aria-label="Resolution notes" value={notes} onChange={(event) => setNotes(event.target.value)} minLength={3} maxLength={2000} required placeholder="Document your resolution" /><button className="text-button" disabled={busy}>{busy ? 'Saving…' : 'Resolve'}</button>{error && <small className="inline-error">{error}</small>}</form>;
+    { key: 'actions', label: 'Resolution', render: (row) => row.status === 'resolved' ? String(row.resolution_notes || 'Resolved') : <span className="muted">Open · awaiting reviewer</span> },
+  ]} emptyTitle="No findings" emptyDetail="Findings appear here after reconciliation runs elsewhere." />;
 }
 
 function Webhooks({ path, request }: { path: string; request: APIRequest }) {
@@ -279,6 +397,8 @@ function SearchTable({ rows, columns, emptyTitle, emptyDetail }: { rows: JsonRow
 }
 
 function operationsScreen(path: string) {
+  if (path.startsWith('/operations/users/')) return { key: 'user-detail', title: 'User explorer', description: 'Identity, accounts, lifetime totals and linked financial records for one user.' };
+  if (path === '/operations/users') return { key: 'users', title: 'User financial explorer', description: 'Search users by identity, account, payment or journal reference.' };
   if (path.startsWith('/operations/businesses')) return { key: 'businesses', title: 'Businesses', description: 'Browse fictional businesses and their registered status.' };
   if (path.startsWith('/operations/accounts')) return { key: 'accounts', title: 'Business accounts', description: 'Inspect ledger balances, active holds, and available funds.' };
   if (path.startsWith('/operations/transactions')) return { key: 'transactions', title: 'Transactions', description: 'Search posted journals across the workspace.' };

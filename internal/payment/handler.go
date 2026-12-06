@@ -19,13 +19,104 @@ func NewHandler(db *pgxpool.Pool, provider Provider) *Handler {
 
 func (h *Handler) Routes(r chi.Router) {
 	r.Get("/{accountID}/payments", h.list)
+	r.Get("/{accountID}/payments/received", h.listReceived)
 	r.Post("/{accountID}/payments/preview", h.preview)
 	r.Post("/{accountID}/payments", h.create)
 	r.Get("/{accountID}/payments/{paymentID}", h.get)
+	r.Get("/{accountID}/payments/{paymentID}/settlement", h.settlementDetail)
+	r.Post("/{accountID}/payments/{paymentID}/settlements/preview", h.previewSettlement)
+	r.Post("/{accountID}/payments/{paymentID}/settlements", h.createSettlement)
 	r.Post("/{accountID}/payments/confirmations/{confirmationID}/cancel", h.cancelConfirmation)
 	r.Post("/{accountID}/payments/{paymentID}/complete", h.complete)
 	r.Post("/{accountID}/payments/{paymentID}/fail", h.failPayment)
 	r.Post("/{accountID}/payments/{paymentID}/return", h.returnPayment)
+}
+
+// listReceived shows completed payments where this account is the receiver.
+func (h *Handler) listReceived(w http.ResponseWriter, r *http.Request) {
+	user, _ := middleware.UserID(r.Context())
+	items, err := h.service.ListReceived(r.Context(), user, chi.URLParam(r, "accountID"))
+	switch {
+	case errors.Is(err, ErrNotFound):
+		write(w, http.StatusNotFound, map[string]string{"error": "account not found"})
+	case err != nil:
+		write(w, http.StatusInternalServerError, map[string]string{"error": "could not list received payments"})
+	default:
+		write(w, http.StatusOK, map[string]any{"payments": items})
+	}
+}
+
+func (h *Handler) settlementDetail(w http.ResponseWriter, r *http.Request) {
+	user, _ := middleware.UserID(r.Context())
+	detail, err := h.service.GetSettlementDetail(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "paymentID"))
+	switch {
+	case errors.Is(err, ErrNotFound), errors.Is(err, pgx.ErrNoRows):
+		write(w, http.StatusNotFound, map[string]string{"error": "received payment not found"})
+	case errors.Is(err, ErrNotReceiver):
+		write(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+	case err != nil:
+		write(w, http.StatusInternalServerError, map[string]string{"error": "could not load settlement detail"})
+	default:
+		write(w, http.StatusOK, detail)
+	}
+}
+
+func (h *Handler) previewSettlement(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		SettlementAmount int64  `json:"settlement_amount_cents"`
+		ReturnAmount     *int64 `json:"return_amount_cents"`
+	}
+	if err := decode(w, r, &in); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	user, _ := middleware.UserID(r.Context())
+	preview, err := h.service.PreviewSettlement(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "paymentID"), in.SettlementAmount, in.ReturnAmount)
+	switch {
+	case errors.Is(err, ErrNotFound), errors.Is(err, pgx.ErrNoRows):
+		write(w, http.StatusNotFound, map[string]string{"error": "received payment not found"})
+	case errors.Is(err, ErrNotReceiver):
+		write(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+	case errors.Is(err, ErrNotEligibleForSettlement):
+		write(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	case errors.Is(err, ErrSettlementExceedsEligible):
+		write(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+	case err != nil:
+		write(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		write(w, http.StatusOK, preview)
+	}
+}
+
+func (h *Handler) createSettlement(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		SettlementAmount int64  `json:"settlement_amount_cents"`
+		ReturnAmount     *int64 `json:"return_amount_cents"`
+	}
+	if err := decode(w, r, &in); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	user, _ := middleware.UserID(r.Context())
+	result, err := h.service.CreateSettlement(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "paymentID"), in.SettlementAmount, in.ReturnAmount, r.Header.Get("Idempotency-Key"))
+	switch {
+	case errors.Is(err, ErrNotFound), errors.Is(err, pgx.ErrNoRows):
+		write(w, http.StatusNotFound, map[string]string{"error": "received payment not found"})
+	case errors.Is(err, ErrNotReceiver):
+		write(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+	case errors.Is(err, ErrNotEligibleForSettlement), errors.Is(err, ErrConflict):
+		write(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	case errors.Is(err, ErrSettlementExceedsEligible):
+		write(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+	case err != nil:
+		write(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		status := http.StatusCreated
+		if result.Duplicate {
+			status = http.StatusOK
+		}
+		write(w, status, result)
+	}
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {

@@ -49,3 +49,22 @@ func RequireRole(role string) func(http.Handler) http.Handler {
 		})
 	}
 }
+
+// ReadOnly rejects every request method that can mutate state with HTTP 403.
+// The operations role is strictly view-only: payments, settlements, refunds,
+// reversals, tax configuration and account changes must all fail here on the
+// backend, regardless of what any frontend exposes.
+func ReadOnly() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet, http.MethodHead, http.MethodOptions:
+				next.ServeHTTP(w, r)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"operations access is read-only; financial mutations are forbidden"}`))
+			}
+		})
+	}
+}
