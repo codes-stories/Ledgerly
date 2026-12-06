@@ -125,6 +125,16 @@ func TestFundIsBalancedAndConcurrentRetryPostsOnce(t *testing.T) {
 	if balance.LedgerBalance != 50000 || balance.AvailableBalance != 50000 {
 		t.Fatalf("unexpected balance: %+v", balance)
 	}
+	transaction, err := svc.Transaction(ctx, uid, aid, journalID)
+	if err != nil {
+		t.Fatalf("load posted transaction details: %v", err)
+	}
+	if transaction.ID != journalID || transaction.Amount != 50000 || transaction.Direction != "credit" {
+		t.Fatalf("unexpected transaction detail: %+v", transaction)
+	}
+	if _, err := svc.Transaction(ctx, newTestID(), aid, journalID); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("expected ownership check to hide transaction, got %v", err)
+	}
 	var journalCount, debit, credit int64
 	if err := db.QueryRow(ctx, `SELECT count(*) FROM journal_transactions WHERE id=$1`, journalID).Scan(&journalCount); err != nil {
 		t.Fatal(err)

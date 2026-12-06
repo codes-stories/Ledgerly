@@ -17,6 +17,7 @@ Base URL: `http://localhost:8080/api/v1`. Authenticated APIs require `Authorizat
 | GET | `/accounts` | List own accounts |
 | GET | `/accounts/{accountID}/balance` | Backend-derived ledger, holds, and available balance |
 | GET | `/accounts/{accountID}/transactions` | Latest 100 posted ledger transactions |
+| GET | `/accounts/{accountID}/transactions/{transactionID}` | Fetch one posted transaction after verifying account ownership |
 | POST | `/accounts/{accountID}/fund` | Simulated funding; requires `Idempotency-Key` and `amount_cents` |
 | GET / POST | `/accounts/{accountID}/cards` | List or create a simulated card |
 | POST | `/accounts/{accountID}/cards/{cardID}/authorize` | Simulate authorization; request includes `provider_event_id`, `merchant`, `amount_cents` |

@@ -18,6 +18,7 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Get("/", h.list)
 	r.Get("/{accountID}/balance", h.balance)
 	r.Get("/{accountID}/transactions", h.transactions)
+	r.Get("/{accountID}/transactions/{transactionID}", h.transaction)
 	r.Post("/{accountID}/fund", h.fund)
 }
 func (h *Handler) transactions(w http.ResponseWriter, r *http.Request) {
@@ -36,6 +37,19 @@ func (h *Handler) transactions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, 200, map[string]any{"transactions": t})
+}
+func (h *Handler) transaction(w http.ResponseWriter, r *http.Request) {
+	uid, _ := middleware.UserID(r.Context())
+	item, err := h.s.Transaction(r.Context(), uid, chi.URLParam(r, "accountID"), chi.URLParam(r, "transactionID"))
+	if errors.Is(err, ledger.ErrAccountNotFound) {
+		write(w, http.StatusNotFound, map[string]string{"error": "transaction not found"})
+		return
+	}
+	if err != nil {
+		write(w, http.StatusInternalServerError, map[string]string{"error": "could not read transaction"})
+		return
+	}
+	write(w, http.StatusOK, item)
 }
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	uid, _ := middleware.UserID(r.Context())

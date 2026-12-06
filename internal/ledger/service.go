@@ -122,6 +122,31 @@ func (s *Service) Transactions(ctx context.Context, user, account string) ([]Tra
 	}
 	return out, rows.Err()
 }
+
+// Transaction returns one posted journal summary only when the requester owns its account.
+func (s *Service) Transaction(ctx context.Context, user, account, transaction string) (Transaction, error) {
+	var item Transaction
+	err := s.db.QueryRow(ctx, `
+		SELECT jt.id::text,jt.reference,jt.transaction_type,jt.description,
+		       COALESCE(SUM(je.amount),0)::bigint,
+	       CASE WHEN COALESCE(SUM(je.amount) FILTER (WHERE je.direction=la.normal_balance),0) >=
+	                      COALESCE(SUM(je.amount) FILTER (WHERE je.direction<>la.normal_balance),0)
+	            THEN 'credit' ELSE 'debit' END,
+	       a.currency,jt.created_at
+		FROM accounts a
+		JOIN business_members bm ON bm.business_id=a.business_id AND bm.user_id=$2::uuid AND bm.role='owner'
+		JOIN ledger_accounts la ON la.account_id=a.id
+		JOIN journal_entries je ON je.ledger_account_id=la.id
+		JOIN journal_transactions jt ON jt.id=je.journal_transaction_id AND jt.status='posted'
+		WHERE a.id=$1::uuid AND jt.id=$3::uuid
+		GROUP BY jt.id,jt.reference,jt.transaction_type,jt.description,la.normal_balance,a.currency`, account, user, transaction).
+		Scan(&item.ID, &item.Reference, &item.Type, &item.Description, &item.Amount, &item.Direction, &item.Currency, &item.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Transaction{}, ErrAccountNotFound
+	}
+	return item, err
+}
+
 func (s *Service) Fund(ctx context.Context, user, account, key string, amount int64) (FundResult, error) {
 	if amount <= 0 {
 		return FundResult{}, fmt.Errorf("amount_cents must be positive")
