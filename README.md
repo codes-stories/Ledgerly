@@ -5,6 +5,8 @@ Ledgerly is a simulated, ledger-driven business finance platform. It uses fictio
 ## Current implementation status
 
 - Phases 1–7: Go/Chi API, PostgreSQL 16, immutable double-entry ledger, account ownership, card/payment lifecycles, Stripe test-mode funding, Plaid Sandbox import, and operations reconciliation/case audit workflows.
+- Card authorizations can be cancelled before settlement, releasing holds without a journal. Concurrent duplicate settlement requests post one debit only.
+- Simulated outbound payments support pending, completed, failed, and returned states. Failure releases the reservation; returns post an auditable compensating journal.
 - Owner UI: responsive API-backed dashboard, activity details, CSV statement, card lifecycle controls, payment tracking, Stripe Elements funding flow, and Plaid Link/import activity.
 - Operations UI: separate role-gated workspace with account and business views, searchable/paginated records, reconciliation, case resolution, webhook/external activity, and audit review.
 - Backend login and role enforcement are server-side. Owner account APIs verify business membership; operations APIs require the `ops` role.

@@ -122,9 +122,10 @@ function Cards({ path, request }: { path: string; request: APIRequest }) {
 
 function Payments({ path, request }: { path: string; request: APIRequest }) {
   const resource = useApiRows(request, '/api/v1/ops/payments', 'payments');
+  const settlements = useApiRows(request, '/api/v1/ops/settlements', 'settlements');
   const id = path.split('/').filter(Boolean).at(-1);
   const rows = id && id !== 'payments' ? resource.rows.filter((row) => String(row.id) === id) : resource.rows;
-  return <Panel title="Payment monitoring" description="Internal simulator status and associated journal references." count={resource.rows.length}>
+  return <><Panel title={id && id !== 'payments' ? 'Payment details' : 'Payment monitoring'} description="Internal simulator status and associated journal references." count={resource.rows.length}>
     <Notice message={resource.error} error />
     <SearchTable rows={rows} columns={[
       { key: 'created_at', label: 'Created', render: (row) => shortDate(row.created_at) }, { key: 'business_name', label: 'Business' },
@@ -133,7 +134,47 @@ function Payments({ path, request }: { path: string; request: APIRequest }) {
       { key: 'status', label: 'Status', render: (row) => <StateBadge value={row.status} /> },
       { key: 'journal_transaction_id', label: 'Journal ID', render: (row) => <span className="mono">{String(row.journal_transaction_id || '—')}</span> },
     ]} emptyTitle="No payments" emptyDetail="Outgoing payments will appear here." />
-  </Panel>;
+  </Panel><SettlementQueue resource={settlements} request={request} /></>;
+}
+
+function SettlementQueue({ resource, request }: { resource: ReturnType<typeof useApiRows>; request: APIRequest }) {
+  const [selected, setSelected] = useState<JsonRow | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!selected) return;
+    const values = new FormData(event.currentTarget);
+    const submittedAction = String((event.nativeEvent as SubmitEvent).submitter ? ((event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement).value : '');
+    if (!['approve', 'reject', 'hold', 'request_information'].includes(submittedAction)) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const response = await request(`/api/v1/ops/settlements/${selected.id}/action`, { method: 'POST', body: JSON.stringify({ action: submittedAction, reason: String(values.get('reason')), evidence_reference: String(values.get('evidence')) }) });
+      setNotice(String(response.note || `Settlement ${submittedAction.replaceAll('_', ' ')} recorded.`)); setSelected(null); resource.reload();
+    } catch (cause) { setError((cause as Error).message); }
+    finally { setBusy(false); }
+  };
+  return <><Notice message={resource.error || error} error /><Notice message={notice} /><Panel title="Settlement review queue" description="Operator decisions are recorded for the payment. Approvals do not prove that external funds settled." count={resource.rows.filter((row) => ['pending_review', 'on_hold', 'information_requested'].includes(String(row.status))).length}>
+    <SearchTable rows={resource.rows} columns={[
+      { key: 'created_at', label: 'Created', render: (row) => shortDate(row.created_at) }, { key: 'business_name', label: 'Sender business' },
+      { key: 'payment_reference', label: 'Payment reference', render: (row) => <span className="mono">{String(row.payment_reference)}</span> },
+      { key: 'recipient_name', label: 'Recipient' },
+      { key: 'settlement_amount_cents', label: 'Settlement amount', render: (row) => money(Number(row.settlement_amount_cents), String(row.currency || 'USD')) },
+      { key: 'status', label: 'Review status', render: (row) => <StateBadge value={row.status} /> },
+      { key: 'actions', label: 'Review', render: (row) => ['pending_review', 'on_hold', 'information_requested'].includes(String(row.status)) ? <button className="text-button" onClick={() => { setSelected(row); setError(''); }}>Review details</button> : String(row.action_reason || 'Reviewed') },
+    ]} emptyTitle="No settlements to review" emptyDetail="Completed simulated payments appear here for an operations decision." />
+  </Panel>
+  {selected && <div className="modal-backdrop" role="presentation"><section className="panel confirmation-modal" role="dialog" aria-modal="true" aria-labelledby="settlement-title">
+    <p className="eyebrow">Operations · Settlement review</p><h2 id="settlement-title">Review settlement details</h2>
+    <p className="notice">{String(selected.settlement_type)}. A Ledgerly review decision is not external bank settlement evidence.</p>
+    <dl className="detail-list"><dt>Payment reference</dt><dd className="mono">{String(selected.payment_reference)}</dd><dt>Sender</dt><dd>{String(selected.business_name)} · {String(selected.account_number)}</dd><dt>Recipient</dt><dd>{String(selected.recipient_name)} · {String(selected.recipient_account_mask)}</dd><dt>Original status</dt><dd><StateBadge value={selected.payment_status} /></dd><dt>Purpose</dt><dd>{String(selected.purpose || '—')}</dd><dt>Payment amount</dt><dd>{money(Number(selected.amount_cents), String(selected.currency || 'USD'))}</dd><dt>Settlement amount</dt><dd>{money(Number(selected.settlement_amount_cents), String(selected.currency || 'USD'))}</dd><dt>Transaction fees</dt><dd>{money(Number(selected.fee_cents), String(selected.currency || 'USD'))}</dd><dt>Taxable amount</dt><dd>{money(Number(selected.taxable_amount_cents || 0), String(selected.currency || 'USD'))}</dd><dt>Tax breakdown</dt><dd>{Array.isArray(selected.tax_components) && selected.tax_components.length ? JSON.stringify(selected.tax_components) : 'No configured tax applied'}</dd><dt>Total settlement</dt><dd>{money(Number(selected.settlement_amount_cents) - Number(selected.fee_cents) + Number(selected.tax_cents), String(selected.currency || 'USD'))}</dd><dt>Settlement date</dt><dd>{shortDate(selected.reviewed_at || selected.created_at)}</dd><dt>Settlement reference</dt><dd className="mono">{String(selected.settlement_reference)}</dd><dt>Provider reference</dt><dd className="mono">{String(selected.settlement_provider_reference || selected.provider_reference || '—')}</dd><dt>Supporting invoice</dt><dd>{String(selected.supporting_invoice || 'Not attached')}</dd><dt>Evidence</dt><dd>{String(selected.evidence_reference || 'Not attached')}</dd></dl>
+    <form onSubmit={submit} className="settlement-action-form"><label>Reviewer reason<input name="reason" minLength={3} maxLength={2000} required placeholder="Record what you checked and why" /></label><label>Evidence reference<input name="evidence" maxLength={300} placeholder="Bank/provider record ID; required to approve" /></label>
+      <div className="confirmation-actions"><button type="button" className="secondary" disabled={busy} onClick={() => setSelected(null)}>Cancel</button><button type="submit" value="hold" className="secondary" disabled={busy}>Put on hold</button><button type="submit" value="request_information" className="secondary" disabled={busy}>Request information</button><button type="submit" value="reject" className="secondary" disabled={busy}>Reject</button><button type="submit" value="approve" className="primary" disabled={busy}>{busy ? 'Saving…' : 'Confirm settlement review'}</button></div>
+      {error && <p className="inline-error" role="alert">{error}</p>}
+    </form>
+  </section></div>}
+  </>;
 }
 
 function Reconciliation({ request }: { request: APIRequest }) {

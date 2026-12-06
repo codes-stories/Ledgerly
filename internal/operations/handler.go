@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/your-github-username/ledgerly/internal/middleware"
+	taxpkg "github.com/your-github-username/ledgerly/internal/tax"
 )
 
 type Handler struct{ db *pgxpool.Pool }
@@ -22,12 +25,238 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Get("/transactions", h.transactions)
 	r.Get("/cards", h.cards)
 	r.Get("/payments", h.payments)
+	r.Get("/settlements", h.settlements)
+	r.Post("/settlements/{settlementID}/action", h.settlementAction)
+	r.Get("/tax-rules", h.taxRules)
+	r.Post("/tax-rules", h.configureTaxRule)
 	r.Get("/webhooks", h.webhooks)
 	r.Get("/external-transactions", h.externalTransactions)
 	r.Post("/reconciliation/runs", h.runReconciliation)
 	r.Get("/reconciliation/cases", h.cases)
 	r.Post("/reconciliation/cases/{caseID}/resolve", h.resolveCase)
 	r.Get("/audit", h.audit)
+}
+
+func (h *Handler) settlements(w http.ResponseWriter, r *http.Request) {
+	rows, err := h.db.Query(r.Context(), `SELECT sr.id::text,sr.payment_id::text,p.reference,p.status,p.amount,p.currency,p.purpose,p.recipient_name,p.recipient_account_mask,p.provider_reference,
+		sr.settlement_amount,sr.fee_amount,sr.tax_amount,sr.tax_snapshot,sr.settlement_reference,sr.provider_reference,sr.supporting_invoice,sr.evidence_reference,sr.status,sr.action_reason,sr.reviewed_by::text,sr.reviewed_at,sr.created_at,a.account_number,b.display_name
+		FROM settlement_records sr JOIN payments p ON p.id=sr.payment_id JOIN accounts a ON a.id=p.account_id JOIN businesses b ON b.id=a.business_id
+		ORDER BY sr.created_at DESC LIMIT 500`)
+	if err != nil {
+		fail(w)
+		return
+	}
+	defer rows.Close()
+	result := []map[string]any{}
+	for rows.Next() {
+		var id, paymentID, paymentRef, paymentStatus, currency, purpose, recipient, recipientMask, providerRef, settlementRef, settlementProvider, status, account, business string
+		var amount, settlementAmount, fee, tax int64
+		var taxRaw []byte
+		var supportingInvoice, evidence, reason, reviewedBy *string
+		var reviewedAt, createdAt any
+		if err := rows.Scan(&id, &paymentID, &paymentRef, &paymentStatus, &amount, &currency, &purpose, &recipient, &recipientMask, &providerRef, &settlementAmount, &fee, &tax, &taxRaw, &settlementRef, &settlementProvider, &supportingInvoice, &evidence, &status, &reason, &reviewedBy, &reviewedAt, &createdAt, &account, &business); err != nil {
+			fail(w)
+			return
+		}
+		var components any
+		_ = json.Unmarshal(taxRaw, &components)
+		result = append(result, map[string]any{"id": id, "payment_id": paymentID, "payment_reference": paymentRef, "payment_status": paymentStatus, "amount_cents": amount, "currency": currency, "purpose": purpose, "recipient_name": recipient, "recipient_account_mask": recipientMask, "provider_reference": providerRef, "settlement_amount_cents": settlementAmount, "fee_cents": fee, "tax_cents": tax, "tax_components": components, "settlement_reference": settlementRef, "settlement_provider_reference": settlementProvider, "supporting_invoice": supportingInvoice, "evidence_reference": evidence, "status": status, "action_reason": reason, "reviewed_by": reviewedBy, "reviewed_at": reviewedAt, "created_at": createdAt, "account_number": account, "business_name": business, "settlement_type": "simulated; provider evidence not connected"})
+	}
+	if rows.Err() != nil {
+		fail(w)
+		return
+	}
+	write(w, http.StatusOK, map[string]any{"settlements": result})
+}
+
+func (h *Handler) settlementAction(w http.ResponseWriter, r *http.Request) {
+	uid, _ := middleware.UserID(r.Context())
+	var in struct {
+		Action            string `json:"action"`
+		Reason            string `json:"reason"`
+		EvidenceReference string `json:"evidence_reference"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in) != nil || len(in.Reason) < 3 || len(in.Reason) > 2000 {
+		write(w, 400, map[string]string{"error": "action and a 3-2000 character reason are required"})
+		return
+	}
+	statusByAction := map[string]string{"approve": "approved", "reject": "rejected", "hold": "on_hold", "request_information": "information_requested"}
+	status, ok := statusByAction[in.Action]
+	if !ok {
+		write(w, 400, map[string]string{"error": "unsupported settlement action"})
+		return
+	}
+	if in.Action == "approve" && len(in.EvidenceReference) < 3 {
+		write(w, 422, map[string]string{"error": "supporting evidence is required before settlement approval"})
+		return
+	}
+	tx, err := h.db.Begin(r.Context())
+	if err != nil {
+		fail(w)
+		return
+	}
+	defer tx.Rollback(r.Context())
+	id := chi.URLParam(r, "settlementID")
+	var paymentID, previousStatus string
+	err = tx.QueryRow(r.Context(), `UPDATE settlement_records sr SET status=$2,action_reason=$3,evidence_reference=NULLIF($4,''),reviewed_by=$5::uuid,reviewed_at=NOW(),updated_at=NOW()
+		FROM payments p WHERE sr.id=$1::uuid AND p.id=sr.payment_id AND p.initiated_by<>$5::uuid AND sr.status IN ('pending_review','on_hold','information_requested')
+		RETURNING p.id::text,sr.status`, id, status, strings.TrimSpace(in.Reason), strings.TrimSpace(in.EvidenceReference), uid).Scan(&paymentID, &previousStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		write(w, http.StatusConflict, map[string]string{"error": "settlement is unavailable, already actioned, or not eligible for this reviewer"})
+		return
+	}
+	if err != nil {
+		fail(w)
+		return
+	}
+	if err := audit(r, tx, uid, "settlement."+in.Action, "settlement_record", id, map[string]string{"reason": strings.TrimSpace(in.Reason), "evidence_reference": strings.TrimSpace(in.EvidenceReference), "payment_id": paymentID}); err != nil {
+		fail(w)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		fail(w)
+		return
+	}
+	note := "Settlement review recorded. Approval does not prove external funds settled; provider evidence is not integrated."
+	write(w, http.StatusOK, map[string]string{"id": id, "status": previousStatus, "note": note})
+}
+
+func (h *Handler) taxRules(w http.ResponseWriter, r *http.Request) {
+	rows, err := h.db.Query(r.Context(), `SELECT j.code,j.display_name,j.currency,j.enabled,r.rule_key,r.transaction_type,r.tax_basis,r.valid_from,r.valid_to,v.version,v.rate_basis_points,v.components,v.rounding_mode,v.active
+		FROM tax_jurisdictions j LEFT JOIN tax_rules r ON r.jurisdiction_id=j.id LEFT JOIN tax_rule_versions v ON v.tax_rule_id=r.id
+		ORDER BY j.code,r.rule_key,v.version DESC`)
+	if err != nil {
+		fail(w)
+		return
+	}
+	defer rows.Close()
+	items := []map[string]any{}
+	for rows.Next() {
+		var code, name, currency string
+		var enabled bool
+		var key, typ, basis, rounding *string
+		var validFrom, validTo any
+		var version, rate *int
+		var components []byte
+		var active *bool
+		if err := rows.Scan(&code, &name, &currency, &enabled, &key, &typ, &basis, &validFrom, &validTo, &version, &rate, &components, &rounding, &active); err != nil {
+			fail(w)
+			return
+		}
+		var componentData any
+		if len(components) > 0 {
+			_ = json.Unmarshal(components, &componentData)
+		}
+		items = append(items, map[string]any{"jurisdiction": code, "display_name": name, "currency": currency, "enabled": enabled, "rule_key": key, "transaction_type": typ, "tax_basis": basis, "valid_from": validFrom, "valid_to": validTo, "version": version, "rate_basis_points": rate, "components": componentData, "rounding_mode": rounding, "active": active})
+	}
+	if rows.Err() != nil {
+		fail(w)
+		return
+	}
+	write(w, http.StatusOK, map[string]any{"tax_rules": items, "notice": "No tax is applied unless an enabled, applicable versioned rule exists."})
+}
+
+func (h *Handler) configureTaxRule(w http.ResponseWriter, r *http.Request) {
+	uid, _ := middleware.UserID(r.Context())
+	var in struct {
+		JurisdictionCode string `json:"jurisdiction_code"`
+		JurisdictionName string `json:"jurisdiction_name"`
+		Currency string `json:"currency"`
+		JurisdictionEnabled bool `json:"jurisdiction_enabled"`
+		RuleKey string `json:"rule_key"`
+		TransactionType string `json:"transaction_type"`
+		TaxBasis string `json:"tax_basis"`
+		ValidFrom string `json:"valid_from"`
+		ValidTo string `json:"valid_to"`
+		RateBasisPoints int64 `json:"rate_basis_points"`
+		Components []taxpkg.Component `json:"components"`
+		RoundingMode string `json:"rounding_mode"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&in) != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	in.JurisdictionCode = strings.ToUpper(strings.TrimSpace(in.JurisdictionCode))
+	in.JurisdictionName = strings.TrimSpace(in.JurisdictionName)
+	in.Currency = strings.ToUpper(strings.TrimSpace(in.Currency))
+	in.RuleKey, in.TransactionType = strings.TrimSpace(in.RuleKey), strings.TrimSpace(in.TransactionType)
+	in.ValidFrom, in.ValidTo = strings.TrimSpace(in.ValidFrom), strings.TrimSpace(in.ValidTo)
+	from, err := time.Parse("2006-01-02", in.ValidFrom)
+	if err != nil || len(in.JurisdictionCode) < 2 || len(in.JurisdictionCode) > 32 || in.JurisdictionName == "" || len(in.JurisdictionName) > 120 || len(in.Currency) != 3 || in.RuleKey == "" || len(in.RuleKey) > 80 || in.TransactionType == "" || len(in.TransactionType) > 80 || (in.TaxBasis != "service_fee" && in.TaxBasis != "underlying_service" && in.TaxBasis != "none") || in.RateBasisPoints < 0 || in.RateBasisPoints > 100000 || (in.RoundingMode != "half_up" && in.RoundingMode != "half_even" && in.RoundingMode != "down") {
+		write(w, http.StatusBadRequest, map[string]string{"error": "invalid jurisdiction or tax rule configuration"})
+		return
+	}
+	var to any
+	if in.ValidTo != "" {
+		parsed, parseErr := time.Parse("2006-01-02", in.ValidTo)
+		if parseErr != nil || parsed.Before(from) {
+			write(w, http.StatusBadRequest, map[string]string{"error": "valid_to must be a date on or after valid_from"})
+			return
+		}
+		to = parsed
+	}
+	var sum int64
+	for _, component := range in.Components {
+		if component.Code == "" || component.Label == "" || component.RateBasisPoints < 0 || component.RateBasisPoints > 100000 || sum > 100000-component.RateBasisPoints {
+			write(w, http.StatusBadRequest, map[string]string{"error": "invalid tax component"})
+			return
+		}
+		sum += component.RateBasisPoints
+	}
+	if (in.RateBasisPoints == 0 && len(in.Components) != 0) || (in.RateBasisPoints > 0 && sum != in.RateBasisPoints) || (in.TaxBasis == "none" && in.RateBasisPoints != 0) {
+		write(w, http.StatusBadRequest, map[string]string{"error": "component rates must sum to the configured total; no-basis rules must have zero rate"})
+		return
+	}
+	components, err := json.Marshal(in.Components)
+	if err != nil {
+		fail(w)
+		return
+	}
+	tx, err := h.db.Begin(r.Context())
+	if err != nil {
+		fail(w)
+		return
+	}
+	defer tx.Rollback(r.Context())
+	var jurisdictionID string
+	err = tx.QueryRow(r.Context(), `INSERT INTO tax_jurisdictions(code,display_name,currency,enabled) VALUES($1,$2,$3,$4)
+		ON CONFLICT(code) DO UPDATE SET display_name=EXCLUDED.display_name,currency=EXCLUDED.currency,enabled=EXCLUDED.enabled RETURNING id::text`, in.JurisdictionCode, in.JurisdictionName, in.Currency, in.JurisdictionEnabled).Scan(&jurisdictionID)
+	if err != nil {
+		fail(w)
+		return
+	}
+	var ruleID string
+	err = tx.QueryRow(r.Context(), `INSERT INTO tax_rules(jurisdiction_id,rule_key,transaction_type,tax_basis,valid_from,valid_to)
+		VALUES($1::uuid,$2,$3,$4,$5,$6) ON CONFLICT(jurisdiction_id,rule_key) DO UPDATE SET transaction_type=EXCLUDED.transaction_type,tax_basis=EXCLUDED.tax_basis,valid_from=EXCLUDED.valid_from,valid_to=EXCLUDED.valid_to RETURNING id::text`, jurisdictionID, in.RuleKey, in.TransactionType, in.TaxBasis, from, to).Scan(&ruleID)
+	if err != nil {
+		fail(w)
+		return
+	}
+	if _, err := tx.Exec(r.Context(), `UPDATE tax_rule_versions SET active=FALSE WHERE tax_rule_id=$1::uuid AND active`, ruleID); err != nil {
+		fail(w)
+		return
+	}
+	var version int
+	if err := tx.QueryRow(r.Context(), `SELECT COALESCE(MAX(version),0)+1 FROM tax_rule_versions WHERE tax_rule_id=$1::uuid`, ruleID).Scan(&version); err != nil {
+		fail(w)
+		return
+	}
+	var versionID string
+	err = tx.QueryRow(r.Context(), `INSERT INTO tax_rule_versions(tax_rule_id,version,rate_basis_points,components,rounding_mode,active,created_by)
+		VALUES($1::uuid,$2,$3,$4::jsonb,$5,TRUE,$6::uuid) RETURNING id::text`, ruleID, version, in.RateBasisPoints, string(components), in.RoundingMode, uid).Scan(&versionID)
+	if err != nil {
+		fail(w)
+		return
+	}
+	if err := audit(r, tx, uid, "tax_rule.configure", "tax_rule_version", versionID, map[string]any{"jurisdiction": in.JurisdictionCode, "rule_key": in.RuleKey, "version": version, "basis_points": in.RateBasisPoints, "tax_basis": in.TaxBasis}); err != nil {
+		fail(w)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		fail(w)
+		return
+	}
+	write(w, http.StatusCreated, map[string]any{"jurisdiction_code": in.JurisdictionCode, "rule_key": in.RuleKey, "version": version, "tax_rule_version_id": versionID, "notice": "Configuration stored. No rate was inferred or legally validated by Ledgerly."})
 }
 
 func (h *Handler) overview(w http.ResponseWriter, r *http.Request) {
@@ -237,14 +466,15 @@ func (h *Handler) runReconciliation(w http.ResponseWriter, r *http.Request) {
 		fail(w)
 		return
 	}
-	// Match imported expenses to customer ledger debits using exact cents, currency, and calendar date.
+	// Match imported expenses to customer ledger debits. Exact matches use cents, currency, and day;
+	// a one-cent/one-day near match is surfaced as a reviewer case rather than auto-accepted.
 	_, err = tx.Exec(r.Context(), `INSERT INTO reconciliation_cases(run_id,account_id,external_transaction_id,journal_transaction_id,discrepancy_type,summary)
 SELECT $1::uuid,pi.account_id,et.id,COALESCE(exact.journal_id,near.journal_id),
 CASE WHEN et.status='pending' AND exact.journal_id IS NOT NULL THEN 'status_mismatch' WHEN dup.n>1 THEN 'duplicate_external' WHEN exact.journal_id IS NOT NULL THEN 'duplicate_external' WHEN near.journal_id IS NOT NULL THEN 'amount_mismatch' ELSE 'missing_internal' END,
-CASE WHEN et.status='pending' AND exact.journal_id IS NOT NULL THEN 'External transaction is pending while a matching internal journal is posted.' WHEN dup.n>1 OR exact.journal_id IS NOT NULL THEN 'Multiple imported external records match this posted internal ledger transaction.' WHEN near.journal_id IS NOT NULL THEN 'A posted internal transaction exists on this date, but its amount differs from the external record.' ELSE 'No posted internal transaction matches the external amount, currency, and date.' END
+CASE WHEN et.status='pending' AND exact.journal_id IS NOT NULL THEN 'External transaction is pending while a matching internal journal is posted.' WHEN dup.n>1 OR exact.journal_id IS NOT NULL THEN 'Multiple imported external records match this posted internal ledger transaction.' WHEN near.journal_id IS NOT NULL THEN 'Near match for review: external '||abs(et.amount)::text||' cents on '||et.transaction_date::text||'; internal '||near.amount::text||' cents posted on '||near.posted_on::text||'. Matching tolerance is at most one cent and one calendar day.' ELSE 'No posted internal transaction matches the external amount, currency, and date.' END
 FROM external_transactions et JOIN external_bank_accounts eba ON eba.id=et.external_bank_account_id JOIN plaid_items pi ON pi.id=eba.plaid_item_id
 LEFT JOIN LATERAL (SELECT jt.id journal_id FROM journal_transactions jt JOIN journal_entries je ON je.journal_transaction_id=jt.id JOIN ledger_accounts la ON la.id=je.ledger_account_id WHERE jt.status='posted' AND la.account_id=pi.account_id AND je.currency=et.currency AND je.amount=abs(et.amount) AND jt.created_at::date=et.transaction_date AND la.normal_balance<>je.direction ORDER BY jt.created_at LIMIT 1) exact ON TRUE
-LEFT JOIN LATERAL (SELECT jt.id journal_id FROM journal_transactions jt JOIN journal_entries je ON je.journal_transaction_id=jt.id JOIN ledger_accounts la ON la.id=je.ledger_account_id WHERE jt.status='posted' AND la.account_id=pi.account_id AND je.currency=et.currency AND je.amount<>abs(et.amount) AND jt.created_at::date=et.transaction_date AND la.normal_balance<>je.direction ORDER BY jt.created_at LIMIT 1) near ON TRUE
+LEFT JOIN LATERAL (SELECT jt.id journal_id,je.amount,jt.created_at::date posted_on FROM journal_transactions jt JOIN journal_entries je ON je.journal_transaction_id=jt.id JOIN ledger_accounts la ON la.id=je.ledger_account_id WHERE jt.status='posted' AND la.account_id=pi.account_id AND je.currency=et.currency AND abs(je.amount-abs(et.amount))<=1 AND jt.created_at::date BETWEEN et.transaction_date-1 AND et.transaction_date+1 AND NOT (je.amount=abs(et.amount) AND jt.created_at::date=et.transaction_date) AND la.normal_balance<>je.direction ORDER BY abs(je.amount-abs(et.amount)),abs(jt.created_at::date-et.transaction_date),jt.created_at LIMIT 1) near ON TRUE
 LEFT JOIN LATERAL (SELECT COUNT(*)::bigint n FROM external_transactions dupe JOIN external_bank_accounts dba ON dba.id=dupe.external_bank_account_id WHERE dba.plaid_item_id=pi.id AND dupe.status='posted' AND dupe.currency=et.currency AND dupe.amount=et.amount AND dupe.transaction_date=et.transaction_date) dup ON TRUE
 WHERE et.status IN ('posted','pending') AND (exact.journal_id IS NULL OR dup.n>1 OR (et.status='pending' AND exact.journal_id IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM reconciliation_cases rc WHERE rc.external_transaction_id=et.id AND rc.status<>'resolved')`, runID)
 	if err != nil {

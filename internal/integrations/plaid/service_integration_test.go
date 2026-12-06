@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shopspring/decimal"
 )
 
 type fakePlaidProvider struct {
@@ -88,8 +89,8 @@ func TestPlaidSyncStoresExternalTransactionsAndEncryptsToken(t *testing.T) {
 	}
 	key := []byte("0123456789abcdef0123456789abcdef")
 	provider := &fakePlaidProvider{pages: []SyncPage{
-		{Added: []BankTransaction{{ProviderID: "tx-1", AccountID: "plaid-account-1", Amount: 12.34, Currency: "USD", Name: "Hardware Store", Merchant: "Hardware Store", Date: "2026-12-01"}, {ProviderID: "tx-2", AccountID: "plaid-account-1", Amount: 4.50, Currency: "USD", Name: "Coffee Shop", Date: "2026-12-02"}}, Next: "cursor-1", HasMore: true},
-		{Modified: []BankTransaction{{ProviderID: "tx-1", AccountID: "plaid-account-1", Amount: 11.99, Currency: "USD", Name: "Hardware Store Updated", Merchant: "Hardware Store", Date: "2026-12-01"}}, Removed: []RemovedTransaction{{ProviderID: "tx-2", AccountID: "plaid-account-1"}}, Next: "cursor-2"},
+		{Added: []BankTransaction{{ProviderID: "tx-1", AccountID: "plaid-account-1", Amount: decimal.RequireFromString("12.34"), Currency: "USD", Name: "Hardware Store", Merchant: "Hardware Store", Date: "2026-12-01"}, {ProviderID: "tx-2", AccountID: "plaid-account-1", Amount: decimal.RequireFromString("4.50"), Currency: "USD", Name: "Coffee Shop", Date: "2026-12-02"}}, Next: "cursor-1", HasMore: true},
+		{Modified: []BankTransaction{{ProviderID: "tx-1", AccountID: "plaid-account-1", Amount: decimal.RequireFromString("11.99"), Currency: "USD", Name: "Hardware Store Updated", Merchant: "Hardware Store", Date: "2026-12-01"}}, Removed: []RemovedTransaction{{ProviderID: "tx-2", AccountID: "plaid-account-1"}}, Next: "cursor-2"},
 	}}
 	svc := NewWithProvider(db, provider, key, "")
 	linkToken, err := svc.LinkToken(ctx, userID, accountID)

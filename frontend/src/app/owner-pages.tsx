@@ -157,6 +157,7 @@ function Cards({ account, request, onError }: { account: Account; request: APIRe
     } catch (cause) { setLocalError((cause as Error).message); }
   };
   const reverse = (transaction: JsonRow) => mutate(() => request(`/api/v1/accounts/${account.id}/card-transactions/${transaction.id}/reverse`, { method: 'POST', body: JSON.stringify({ provider_event_id: `reverse-${crypto.randomUUID()}` }) }), 'Reversal posted as a compensating entry.');
+  const cancel = (transaction: JsonRow) => mutate(() => request(`/api/v1/accounts/${account.id}/card-transactions/${transaction.id}/cancel`, { method: 'POST', body: JSON.stringify({ provider_event_id: `cancel-${crypto.randomUUID()}` }) }), 'Authorization cancelled and hold released.');
   const activeCards = cards.rows.filter((card) => card.status === 'active');
   return <>
     <Notice message={localError || cards.error || events.error} error /><Notice message={message} />
@@ -170,7 +171,7 @@ function Cards({ account, request, onError }: { account: Account; request: APIRe
         { key: 'authorized_amount_cents', label: 'Authorized', render: (row) => money(Number(row.authorized_amount_cents), String(row.currency || account.currency)) },
         { key: 'settled_amount_cents', label: 'Settled', render: (row) => money(Number(row.settled_amount_cents), String(row.currency || account.currency)) },
         { key: 'active_hold_cents', label: 'Active hold', render: (row) => money(Number(row.active_hold_cents), String(row.currency || account.currency)) },
-        { key: 'actions', label: 'Action', render: (row) => row.status === 'authorized' ? <SettleControl busy={busy} onSettle={(amount) => settle(row, amount)} /> : row.status === 'settled' ? <button className="text-button" disabled={busy} onClick={() => reverse(row)}>Reverse</button> : '—' },
+        { key: 'actions', label: 'Action', render: (row) => row.status === 'authorized' ? <div className="card-event-actions"><SettleControl busy={busy} onSettle={(amount) => settle(row, amount)} /><button className="text-button" disabled={busy} onClick={() => cancel(row)}>Cancel hold</button></div> : row.status === 'settled' ? <button className="text-button" disabled={busy} onClick={() => reverse(row)}>Reverse</button> : '—' },
       ]} emptyTitle="No card events" emptyDetail="Card authorizations and settlement events will be listed here." />
     </Panel>
   </>;
@@ -186,50 +187,108 @@ function Payments({ account, request, onError }: { account: Account; request: AP
   const [message, setMessage] = useState('');
   const [localError, setLocalError] = useState('');
   const [busy, setBusy] = useState(false);
-  const create = async (event: FormEvent<HTMLFormElement>) => {
+  const [beneficiary, setBeneficiary] = useState<JsonRow | null>(null);
+  const [preview, setPreview] = useState<JsonRow | null>(null);
+  const [receipt, setReceipt] = useState<JsonRow | null>(null);
+  const verify = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = event.currentTarget;
     const data = new FormData(form);
     setBusy(true); setMessage(''); setLocalError('');
     try {
-      const amount = dollarsToCents(String(data.get('amount')));
-      await request(`/api/v1/accounts/${account.id}/payments`, { method: 'POST', headers: { 'Idempotency-Key': `payment-${crypto.randomUUID()}` }, body: JSON.stringify({ recipient_name: String(data.get('recipient')), recipient_account_mask: String(data.get('mask')), amount_cents: amount }) });
-      setMessage('Payment created and funds reserved.');
-      form.reset(); payments.reload();
+      const result = await request(`/api/v1/accounts/${account.id}/beneficiaries/verify`, { method: 'POST', body: JSON.stringify({ email: String(data.get('email')), mobile: String(data.get('mobile')), name: String(data.get('recipient_name')), destination_identifier: String(data.get('destination')), bank_name: String(data.get('bank_name')), routing_details: String(data.get('routing')), external_attestation: data.get('external_attestation') === 'on' }) });
+      setBeneficiary(result);
+      setReceipt(null);
+      setMessage('Recipient lookup completed. Review the verification status before continuing.');
     } catch (cause) { const detail = (cause as Error).message; setLocalError(detail); onError(detail); }
     finally { setBusy(false); }
   };
-  const changeStatus = async (payment: JsonRow, action: 'complete' | 'return') => {
-    const label = action === 'complete' ? 'complete this simulated payment' : 'record a return for this payment';
+  const preparePayment = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!beneficiary) return;
+    const data = new FormData(event.currentTarget);
+    setBusy(true); setLocalError(''); setMessage('');
+    try {
+      const result = await request(`/api/v1/accounts/${account.id}/payments/preview`, { method: 'POST', body: JSON.stringify({ beneficiary_id: beneficiary.id, amount_cents: dollarsToCents(String(data.get('amount'))), purpose: String(data.get('purpose')), invoice_reference: String(data.get('invoice_reference')) }) });
+      setPreview(result);
+    } catch (cause) { const detail = (cause as Error).message; setLocalError(detail); onError(detail); }
+    finally { setBusy(false); }
+  };
+  const cancelPreview = async () => {
+    if (preview?.confirmation_id) {
+      try { await request(`/api/v1/accounts/${account.id}/payments/confirmations/${preview.confirmation_id}/cancel`, { method: 'POST', body: '{}' }); }
+      catch (cause) { setLocalError((cause as Error).message); }
+    }
+    setPreview(null);
+  };
+  const confirmPayment = async () => {
+    if (!preview?.confirmation_id || busy) return;
+    setBusy(true); setLocalError('');
+    try {
+      const result = await request(`/api/v1/accounts/${account.id}/payments`, { method: 'POST', body: JSON.stringify({ confirmation_id: preview.confirmation_id }) });
+      setReceipt(result); setPreview(null); setMessage('Payment confirmed. Funds are reserved pending the simulated provider event.'); payments.reload();
+    } catch (cause) { const detail = (cause as Error).message; setLocalError(detail); onError(detail); }
+    finally { setBusy(false); }
+  };
+  const changeStatus = async (payment: JsonRow, action: 'complete' | 'fail' | 'return') => {
+    const label = action === 'complete' ? 'complete this simulated payment' : action === 'fail' ? 'mark this simulated payment failed' : 'record a return for this payment';
     if (!window.confirm(`Confirm you want to ${label}?`)) return;
     setBusy(true); setLocalError(''); setMessage('');
     try {
       await request(`/api/v1/accounts/${account.id}/payments/${payment.id}/${action}`, { method: 'POST', body: JSON.stringify({ provider_event_id: `${action}-${crypto.randomUUID()}` }) });
-      setMessage(action === 'complete' ? 'Payment completed.' : 'Payment returned with a compensating ledger entry.');
+      setMessage(action === 'complete' ? 'Payment completed.' : action === 'fail' ? 'Payment failed and its reservation was released.' : 'Payment returned with a compensating ledger entry.');
       payments.reload();
     } catch (cause) { const detail = (cause as Error).message; setLocalError(detail); onError(detail); }
     finally { setBusy(false); }
   };
   return <>
     <Notice message={localError || payments.error} error /><Notice message={message} />
-    <Panel title="Send a payment" description="The internal provider simulator reserves available funds until the payment completes or returns."><form className="form-grid" onSubmit={create}><label>Recipient name<input name="recipient" maxLength={120} required placeholder="Northstar Supply Co." /></label><label>Recipient account ending<input name="mask" maxLength={32} required placeholder="•••• 1842" /></label><label>Amount (USD)<input name="amount" inputMode="decimal" required placeholder="125.00" /></label><button className="primary" disabled={busy}>Review and reserve</button></form></Panel>
+    <Panel title="1 · Recipient details" description="A Ledgerly account match requires the registered email and exact Ledgerly account number. Email or phone alone never proves an external bank account.">
+      <form className="form-grid recipient-grid" onChange={() => { setBeneficiary(null); setPreview(null); setReceipt(null); }} onSubmit={verify}>
+        <label>Recipient name<input name="recipient_name" maxLength={120} required placeholder="Recipient legal or business name" /></label>
+        <label>Recipient email (optional)<input name="email" type="email" placeholder="recipient@example.test" /></label>
+        <label>Recipient mobile (optional)<input name="mobile" inputMode="tel" placeholder="+1 415 555 0100" /></label>
+        <label>Account number / payment ID<input name="destination" maxLength={64} required placeholder="Ledgerly account or external destination" /></label>
+        <label>Bank name (external)<input name="bank_name" maxLength={120} placeholder="Bank or destination provider" /></label>
+        <label>IFSC / routing detail (optional)<input name="routing" maxLength={64} placeholder="Routing identifier" /></label>
+        <label className="attestation-field"><input type="checkbox" name="external_attestation" /> I independently checked external beneficiary details. Ledgerly has not verified account ownership.</label>
+        <button className="primary" disabled={busy}>{busy ? 'Checking recipient…' : 'Continue · Verify recipient'}</button>
+      </form>
+    </Panel>
+    {beneficiary && <>
+      <Panel title="2 · Recipient lookup result" description={String(beneficiary.notice)}>
+        <div className="verified-recipient"><StateBadge value={beneficiary.verification_status} /><div><b>{String(beneficiary.verified_name)}</b><small>{String(beneficiary.business_name || (beneficiary.beneficiary_type === 'external' ? 'External recipient' : 'Ledgerly recipient'))}</small></div><span className="mono">{String(beneficiary.destination_mask)}</span>{Boolean(beneficiary.bank_name) && <small>{String(beneficiary.bank_name)}</small>}</div>
+      </Panel>
+      <Panel title="3 · Payment details" description="This is a simulated outbound payment. No tax or fee is added unless an applicable configured rule exists.">
+        <form className="form-grid" onSubmit={preparePayment}><label>Amount (USD)<input name="amount" inputMode="decimal" required placeholder="125.00" /></label><label>Payment purpose<input name="purpose" maxLength={240} required placeholder="Invoice INV-1042 supplier payment" /></label><label>Invoice / reference (optional)<input name="invoice_reference" maxLength={80} placeholder="INV-1042" /></label><button className="primary" disabled={busy}>{busy ? 'Preparing confirmation…' : 'Review payment'}</button></form>
+      </Panel>
+    </>}
+    {receipt && <Panel title="Payment receipt" description="The payment is pending a simulated provider event; this is not proof of an external bank transfer."><dl className="detail-list"><dt>Payment reference</dt><dd className="mono">{String(receipt.reference)}</dd><dt>Recipient</dt><dd>{String(receipt.recipient_name)}</dd><dt>Amount</dt><dd>{money(Number(receipt.amount_cents), String(receipt.currency || 'USD'))}</dd><dt>Status</dt><dd><StateBadge value={receipt.status} /></dd></dl><button className="secondary compact" onClick={() => downloadPaymentReceipt(receipt)}>Download receipt</button></Panel>}
+    {preview && <div className="modal-backdrop" role="presentation"><section className="panel confirmation-modal" role="dialog" aria-modal="true" aria-labelledby="payment-confirmation-title"><p className="eyebrow">4 · Final review</p><h2 id="payment-confirmation-title">Confirm this payment</h2><p className="muted">The server will recheck account authorization, available funds, beneficiary status, and this stored preview before creating the payment.</p><dl className="detail-list"><dt>Verified recipient</dt><dd>{String(preview.recipient_name)}</dd><dt>Business</dt><dd>{String(preview.recipient_business_name || '—')}</dd><dt>Destination</dt><dd>{String(preview.recipient_account_mask)} · {String(preview.bank_name || preview.beneficiary_type || 'Payment destination')}</dd><dt>Verification</dt><dd><StateBadge value={preview.verification_status} /></dd><dt>Purpose</dt><dd>{String(preview.purpose)}</dd><dt>Payment reference</dt><dd className="mono">Preview {String(preview.confirmation_id).slice(0, 8).toUpperCase()}</dd><dt>Amount</dt><dd>{money(Number(preview.amount_cents), String(preview.currency || 'USD'))}</dd><dt>Fees</dt><dd>{money(Number(preview.fee_cents), String(preview.currency || 'USD'))}</dd><dt>Tax</dt><dd>{money(Number(preview.tax_cents), String(preview.currency || 'USD'))}</dd><dt>Total debit</dt><dd><b>{money(Number(preview.total_debit_cents), String(preview.currency || 'USD'))}</b></dd><dt>Expected status</dt><dd><StateBadge value={preview.expected_status} /></dd><dt>Expires</dt><dd>{shortDate(preview.expires_at)}</dd></dl><p className="notice">{String(preview.verification_notice)}</p><div className="confirmation-actions"><button className="secondary" disabled={busy} onClick={cancelPreview}>Cancel</button><button className="primary" disabled={busy} onClick={confirmPayment}>{busy ? 'Submitting…' : 'Confirm Payment'}</button></div></section></div>}
     <Panel title="Payment history" description="Provider status events and ledger postings are recorded for each payment." count={payments.rows.length}><DataTable rows={payments.rows} columns={[
       { key: 'recipient_name', label: 'Recipient', render: (row) => <Link className="detail-trigger" href={`/business/payments/${row.id}`}>{String(row.recipient_name)}</Link> }, { key: 'reference', label: 'Payment reference' },
       { key: 'status', label: 'Status', render: (row) => <StateBadge value={row.status} /> },
       { key: 'amount_cents', label: 'Amount', render: (row) => money(Number(row.amount_cents), String(row.currency || account.currency)) },
       { key: 'created_at', label: 'Created', render: (row) => shortDate(row.created_at) },
-      { key: 'actions', label: 'Simulator event', render: (row) => row.status === 'pending' ? <button className="text-button" disabled={busy} onClick={() => changeStatus(row, 'complete')}>Complete</button> : row.status === 'completed' ? <button className="text-button" disabled={busy} onClick={() => changeStatus(row, 'return')}>Record return</button> : '—' },
+      { key: 'actions', label: 'Simulator event', render: (row) => row.status === 'pending' ? <div className="card-event-actions"><button className="text-button" disabled={busy} onClick={() => changeStatus(row, 'complete')}>Complete</button><button className="text-button" disabled={busy} onClick={() => changeStatus(row, 'fail')}>Mark failed</button></div> : row.status === 'completed' ? <button className="text-button" disabled={busy} onClick={() => changeStatus(row, 'return')}>Record return</button> : '—' },
     ]} emptyTitle="No payments yet" emptyDetail="Payments created for this account will appear here." /></Panel>
   </>;
 }
 
+function downloadPaymentReceipt(payment: JsonRow) {
+  const text = ['Ledgerly simulated payment receipt', `Reference: ${payment.reference}`, `Recipient: ${payment.recipient_name}`, `Amount: ${money(Number(payment.amount_cents), String(payment.currency || 'USD'))}`, `Purpose: ${payment.purpose || '—'}`, `Status: ${payment.status}`, 'This receipt does not prove an external transfer.'].join('\n');
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a'); anchor.href = url; anchor.download = `ledgerly-payment-${String(payment.reference || payment.id)}.txt`; anchor.click(); URL.revokeObjectURL(url);
+}
+
 function PaymentDetails({ account, path, request }: { account: Account; path: string; request: APIRequest }) {
-  const resource = useApiRows(request, `/api/v1/accounts/${account.id}/payments`, 'payments');
   const id = path.split('/').filter(Boolean).at(-1);
-  const payment = resource.rows.find((row) => String(row.id) === id);
+  const resource = useApiObject<JsonRow>(request, id ? `/api/v1/accounts/${account.id}/payments/${encodeURIComponent(id)}` : '');
+  const payment = resource.data;
   return <><Link className="back-link" href="/business/payments">← Back to payments</Link><Panel title={payment ? String(payment.recipient_name) : 'Payment details'} description="Outbound payment status and linked references">
     <Notice message={resource.error} error />
-    {resource.loading ? <p className="muted">Loading payment…</p> : payment ? <dl className="detail-list"><dt>Recipient</dt><dd>{String(payment.recipient_name)}</dd><dt>Account ending</dt><dd>{String(payment.recipient_account_mask)}</dd><dt>Amount</dt><dd>{money(Number(payment.amount_cents), String(payment.currency || account.currency))}</dd><dt>Status</dt><dd><StateBadge value={payment.status} /></dd><dt>Reference</dt><dd className="mono">{String(payment.reference)}</dd><dt>Provider</dt><dd>Internal simulator</dd><dt>Created</dt><dd>{shortDate(payment.created_at)}</dd><dt>Reserved funds</dt><dd>{money(Number(payment.active_hold_cents || 0), String(payment.currency || account.currency))}</dd></dl> : <EmptyState title="Payment not found" detail="This payment may not belong to your account or may be outside recent history." />}
+    {resource.loading ? <p className="muted">Loading payment…</p> : payment ? <><dl className="detail-list"><dt>Transaction ID</dt><dd className="mono">{String(payment.id)}</dd><dt>Recipient</dt><dd>{String(payment.recipient_name)}</dd><dt>Account ending</dt><dd>{String(payment.recipient_account_mask)}</dd><dt>Amount</dt><dd>{money(Number(payment.amount_cents), String(payment.currency || account.currency))}</dd><dt>Fees</dt><dd>{money(Number(payment.fee_cents || 0), String(payment.currency || account.currency))}</dd><dt>Total debit</dt><dd>{money(Number(payment.amount_cents) + Number(payment.fee_cents || 0), String(payment.currency || account.currency))}</dd><dt>Purpose</dt><dd>{String(payment.purpose || '—')}</dd><dt>Invoice reference</dt><dd>{String(payment.invoice_reference || '—')}</dd><dt>Status</dt><dd><StateBadge value={payment.status} /></dd><dt>Reference</dt><dd className="mono">{String(payment.reference)}</dd><dt>Provider</dt><dd>Internal simulator</dd><dt>Created</dt><dd>{shortDate(payment.created_at)}</dd><dt>Completed</dt><dd>{shortDate(payment.completed_at)}</dd><dt>Failure / return details</dt><dd>{String(payment.failure_reason || '—')}</dd><dt>Reserved funds</dt><dd>{money(Number(payment.active_hold_cents || 0), String(payment.currency || account.currency))}</dd></dl><button className="secondary compact" onClick={() => downloadPaymentReceipt(payment)}>Download receipt</button></> : <EmptyState title="Payment not found" detail="This payment may not belong to your account." />}
   </Panel></>;
 }
 

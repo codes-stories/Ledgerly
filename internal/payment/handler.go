@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/your-github-username/ledgerly/internal/middleware"
 )
@@ -18,8 +19,12 @@ func NewHandler(db *pgxpool.Pool, provider Provider) *Handler {
 
 func (h *Handler) Routes(r chi.Router) {
 	r.Get("/{accountID}/payments", h.list)
+	r.Post("/{accountID}/payments/preview", h.preview)
 	r.Post("/{accountID}/payments", h.create)
+	r.Get("/{accountID}/payments/{paymentID}", h.get)
+	r.Post("/{accountID}/payments/confirmations/{confirmationID}/cancel", h.cancelConfirmation)
 	r.Post("/{accountID}/payments/{paymentID}/complete", h.complete)
+	r.Post("/{accountID}/payments/{paymentID}/fail", h.failPayment)
 	r.Post("/{accountID}/payments/{paymentID}/return", h.returnPayment)
 }
 
@@ -35,21 +40,21 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		RecipientName        string `json:"recipient_name"`
-		RecipientAccountMask string `json:"recipient_account_mask"`
-		Amount               int64  `json:"amount_cents"`
+		ConfirmationID string `json:"confirmation_id"`
 	}
 	if err := decode(w, r, &in); err != nil {
 		write(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
 	user, _ := middleware.UserID(r.Context())
-	out, err := h.service.Create(r.Context(), user, chi.URLParam(r, "accountID"), r.Header.Get("Idempotency-Key"), in.RecipientName, in.RecipientAccountMask, in.Amount)
+	out, err := h.service.ConfirmPayment(r.Context(), user, chi.URLParam(r, "accountID"), in.ConfirmationID)
 	if errors.Is(err, ErrNotFound) {
 		write(w, http.StatusNotFound, map[string]string{"error": "account not found"})
 	} else if errors.Is(err, ErrInsufficient) {
 		write(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 	} else if errors.Is(err, ErrConflict) {
+		write(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	} else if errors.Is(err, ErrConfirmationExpired) || errors.Is(err, ErrInvalidState) {
 		write(w, http.StatusConflict, map[string]string{"error": err.Error()})
 	} else if err != nil {
 		write(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -62,12 +67,71 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (h *Handler) preview(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		BeneficiaryID    string `json:"beneficiary_id"`
+		Amount           int64  `json:"amount_cents"`
+		Purpose          string `json:"purpose"`
+		InvoiceReference string `json:"invoice_reference"`
+	}
+	if err := decode(w, r, &in); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	user, _ := middleware.UserID(r.Context())
+	preview, err := h.service.PreviewPayment(r.Context(), user, chi.URLParam(r, "accountID"), in.BeneficiaryID, in.Purpose, in.InvoiceReference, in.Amount)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		write(w, http.StatusNotFound, map[string]string{"error": "account or beneficiary not found"})
+	case errors.Is(err, ErrInsufficient):
+		write(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+	case errors.Is(err, ErrBeneficiaryUnverified):
+		write(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+	case err != nil:
+		write(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		write(w, http.StatusOK, preview)
+	}
+}
+
+func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
+	user, _ := middleware.UserID(r.Context())
+	payment, err := h.service.GetOwnedPayment(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "paymentID"), false)
+	if errors.Is(err, ErrNotFound) || errors.Is(err, pgx.ErrNoRows) {
+		write(w, http.StatusNotFound, map[string]string{"error": "payment not found"})
+		return
+	}
+	if err != nil {
+		write(w, http.StatusInternalServerError, map[string]string{"error": "could not load payment"})
+		return
+	}
+	write(w, http.StatusOK, payment)
+}
+
+func (h *Handler) cancelConfirmation(w http.ResponseWriter, r *http.Request) {
+	user, _ := middleware.UserID(r.Context())
+	err := h.service.CancelConfirmation(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "confirmationID"))
+	if errors.Is(err, ErrConfirmationExpired) {
+		write(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		write(w, http.StatusInternalServerError, map[string]string{"error": "could not cancel payment confirmation"})
+		return
+	}
+	write(w, http.StatusOK, map[string]string{"status": "cancelled"})
+}
+
 func (h *Handler) complete(w http.ResponseWriter, r *http.Request) {
 	h.change(w, r, "completed")
 }
 
 func (h *Handler) returnPayment(w http.ResponseWriter, r *http.Request) {
 	h.change(w, r, "returned")
+}
+
+func (h *Handler) failPayment(w http.ResponseWriter, r *http.Request) {
+	h.change(w, r, "failed")
 }
 
 func (h *Handler) change(w http.ResponseWriter, r *http.Request, status string) {
@@ -83,6 +147,8 @@ func (h *Handler) change(w http.ResponseWriter, r *http.Request, status string) 
 	var err error
 	if status == "completed" {
 		out, err = h.service.Complete(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "paymentID"), in.ProviderEventID)
+	} else if status == "failed" {
+		out, err = h.service.Fail(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "paymentID"), in.ProviderEventID)
 	} else {
 		out, err = h.service.Return(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "paymentID"), in.ProviderEventID)
 	}

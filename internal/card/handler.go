@@ -25,6 +25,7 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Get("/{accountID}/card-transactions", h.listTransactions)
 	r.Post("/{accountID}/card-transactions/{transactionID}/settle", h.settle)
 	r.Post("/{accountID}/card-transactions/{transactionID}/reverse", h.reverse)
+	r.Post("/{accountID}/card-transactions/{transactionID}/cancel", h.cancel)
 }
 
 func (h *Handler) freezeCard(w http.ResponseWriter, r *http.Request) { h.setCardStatus(w, r, "frozen") }
@@ -107,6 +108,19 @@ func (h *Handler) reverse(w http.ResponseWriter, r *http.Request) {
 	user, _ := middleware.UserID(r.Context())
 	out, err := h.service.Reverse(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "transactionID"), in.ProviderEventID)
 	h.respond(w, out, err, http.StatusCreated)
+}
+
+func (h *Handler) cancel(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ProviderEventID string `json:"provider_event_id"`
+	}
+	if err := decode(w, r, &in); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	user, _ := middleware.UserID(r.Context())
+	out, err := h.service.Cancel(r.Context(), user, chi.URLParam(r, "accountID"), chi.URLParam(r, "transactionID"), in.ProviderEventID)
+	h.respond(w, out, err, http.StatusOK)
 }
 
 func (h *Handler) listTransactions(w http.ResponseWriter, r *http.Request) {

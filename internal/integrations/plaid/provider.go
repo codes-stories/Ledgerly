@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	plaidapi "github.com/plaid/plaid-go/v51/legacy"
+	"github.com/shopspring/decimal"
 )
 
 type BankAccount struct {
@@ -20,7 +21,7 @@ type BankAccount struct {
 type BankTransaction struct {
 	ProviderID string
 	AccountID  string
-	Amount     float64
+	Amount     decimal.Decimal
 	Currency   string
 	Name       string
 	Merchant   string
@@ -125,5 +126,7 @@ func mapTransaction(item plaidapi.Transaction) BankTransaction {
 	if currency == "" {
 		currency = "USD"
 	}
-	return BankTransaction{ProviderID: item.GetTransactionId(), AccountID: item.GetAccountId(), Amount: item.GetAmount(), Currency: currency, Name: item.GetName(), Merchant: item.GetMerchantName(), Date: item.GetDate(), Pending: item.GetPending()}
+	// Plaid's generated SDK exposes Amount as float64; convert once at the API boundary,
+	// then keep it decimal through validation and persistence.
+	return BankTransaction{ProviderID: item.GetTransactionId(), AccountID: item.GetAccountId(), Amount: decimal.NewFromFloat(item.GetAmount()), Currency: currency, Name: item.GetName(), Merchant: item.GetMerchantName(), Date: item.GetDate(), Pending: item.GetPending()}
 }

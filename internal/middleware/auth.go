@@ -33,6 +33,10 @@ func Auth(secret string) func(http.Handler) http.Handler {
 	}
 }
 func UserID(ctx context.Context) (string, bool) { v, ok := ctx.Value(userKey).(string); return v, ok }
+func HasRole(ctx context.Context, role string) bool {
+	v, _ := ctx.Value(roleKey).(string)
+	return v == role
+}
 
 func RequireRole(role string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {

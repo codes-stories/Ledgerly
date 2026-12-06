@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -44,7 +45,7 @@ func TestAuthorizationPartialSettlementAndReversal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, name := range []string{"000001_init.up.sql", "000002_ledger.up.sql", "000003_user_roles.up.sql", "000004_cards.up.sql"} {
+	for _, name := range []string{"000001_init.up.sql", "000002_ledger.up.sql", "000003_user_roles.up.sql", "000004_cards.up.sql", "000005_payments.up.sql", "000006_stripe_funding.up.sql", "000007_plaid.up.sql", "000008_operations.up.sql", "000009_lifecycle_failures.up.sql", "000010_recipient_settlement_invoice.up.sql"} {
 		sql, err := os.ReadFile("../../migrations/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -84,13 +85,43 @@ func TestAuthorizationPartialSettlementAndReversal(t *testing.T) {
 	}
 	checkBalance(t, ctx, ledgerSvc, uid, aid, 50000, 8000, 42000)
 
-	settled, err := svc.Settle(ctx, uid, aid, authorized.ID, "settlement-event-0001", 6500)
-	if err != nil || settled.Status != "settled" || settled.SettledAmount != 6500 || settled.SettlementJournal == "" {
-		t.Fatalf("partial settlement failed: result=%+v err=%v", settled, err)
+	settlementResults := make(chan CardTransaction, 2)
+	settlementErrors := make(chan error, 2)
+	startSettlement := make(chan struct{})
+	var settlementWG sync.WaitGroup
+	for range 2 {
+		settlementWG.Add(1)
+		go func() {
+			defer settlementWG.Done()
+			<-startSettlement
+			result, err := svc.Settle(ctx, uid, aid, authorized.ID, "settlement-event-0001", 6500)
+			if err != nil {
+				settlementErrors <- err
+				return
+			}
+			settlementResults <- result
+		}()
 	}
-	duplicate, err := svc.Settle(ctx, uid, aid, authorized.ID, "settlement-event-0001", 6500)
-	if err != nil || !duplicate.Duplicate {
-		t.Fatalf("duplicate settlement was not idempotent: result=%+v err=%v", duplicate, err)
+	close(startSettlement)
+	settlementWG.Wait()
+	close(settlementResults)
+	close(settlementErrors)
+	for err := range settlementErrors {
+		t.Fatal(err)
+	}
+	createdSettlement, replayedSettlement := 0, 0
+	for result := range settlementResults {
+		if result.Status != "settled" || result.SettledAmount != 6500 || result.SettlementJournal == "" {
+			t.Fatalf("unexpected concurrent settlement result: %+v", result)
+		}
+		if result.Duplicate {
+			replayedSettlement++
+		} else {
+			createdSettlement++
+		}
+	}
+	if createdSettlement != 1 || replayedSettlement != 1 {
+		t.Fatalf("expected one settlement and one replay, got created=%d replayed=%d", createdSettlement, replayedSettlement)
 	}
 	checkBalance(t, ctx, ledgerSvc, uid, aid, 43500, 0, 43500)
 	var settlementCount, settlementDebits int64
@@ -110,6 +141,25 @@ func TestAuthorizationPartialSettlementAndReversal(t *testing.T) {
 	checkBalance(t, ctx, ledgerSvc, uid, aid, 50000, 0, 50000)
 	if _, err := svc.Reverse(ctx, uid, aid, authorized.ID, "reversal-event-0002"); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("expected repeated reversal with a new event to be rejected, got %v", err)
+	}
+
+	// An uncaptured authorization can be cancelled; the full hold is released without a journal.
+	cancelledAuth, err := svc.Authorize(ctx, uid, aid, issued.ID, "authorization-event-0002", "Hotel Northstar", 9000)
+	if err != nil || cancelledAuth.Status != "authorized" {
+		t.Fatalf("second authorization failed: result=%+v err=%v", cancelledAuth, err)
+	}
+	checkBalance(t, ctx, ledgerSvc, uid, aid, 50000, 9000, 41000)
+	cancelled, err := svc.Cancel(ctx, uid, aid, cancelledAuth.ID, "cancellation-event-0001")
+	if err != nil || cancelled.Status != "cancelled" || cancelled.ActiveHold != 0 {
+		t.Fatalf("authorization cancellation failed: result=%+v err=%v", cancelled, err)
+	}
+	cancelledAgain, err := svc.Cancel(ctx, uid, aid, cancelledAuth.ID, "cancellation-event-0001")
+	if err != nil || !cancelledAgain.Duplicate || cancelledAgain.Status != "cancelled" {
+		t.Fatalf("duplicate cancellation was not idempotent: result=%+v err=%v", cancelledAgain, err)
+	}
+	checkBalance(t, ctx, ledgerSvc, uid, aid, 50000, 0, 50000)
+	if _, err := svc.Settle(ctx, uid, aid, cancelledAuth.ID, "late-settlement-0001", 9000); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("expected cancelled authorization settlement to be rejected, got %v", err)
 	}
 }
 

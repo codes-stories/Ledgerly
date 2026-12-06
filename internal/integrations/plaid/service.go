@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 	"time"
 
@@ -357,14 +356,14 @@ func (s *Service) aead() (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-func amountToCents(amount float64) (int64, error) {
-	if math.IsNaN(amount) || math.IsInf(amount, 0) {
-		return 0, fmt.Errorf("amount must be finite")
-	}
-	d := decimal.NewFromFloat(amount)
-	if !d.Equal(d.Round(2)) {
+func amountToCents(amount decimal.Decimal) (int64, error) {
+	if !amount.Equal(amount.Round(2)) {
 		return 0, fmt.Errorf("more than two fractional digits")
 	}
-	cents := d.Mul(decimal.NewFromInt(100)).IntPart()
+	centsDecimal := amount.Mul(decimal.NewFromInt(100))
+	if !centsDecimal.BigInt().IsInt64() {
+		return 0, fmt.Errorf("amount exceeds supported integer-cent range")
+	}
+	cents := centsDecimal.IntPart()
 	return cents, nil
 }

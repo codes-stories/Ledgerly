@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -14,18 +15,21 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/your-github-username/ledgerly/internal/account"
 	"github.com/your-github-username/ledgerly/internal/auth"
+	beneficiarypkg "github.com/your-github-username/ledgerly/internal/beneficiary"
 	cardpkg "github.com/your-github-username/ledgerly/internal/card"
 	"github.com/your-github-username/ledgerly/internal/config"
 	dbpkg "github.com/your-github-username/ledgerly/internal/database"
 	plaidpkg "github.com/your-github-username/ledgerly/internal/integrations/plaid"
 	integrationstatus "github.com/your-github-username/ledgerly/internal/integrations/status"
 	stripepkg "github.com/your-github-username/ledgerly/internal/integrations/stripe"
+	invoicepkg "github.com/your-github-username/ledgerly/internal/invoice"
 	authmw "github.com/your-github-username/ledgerly/internal/middleware"
 	ops "github.com/your-github-username/ledgerly/internal/operations"
 	paymentpkg "github.com/your-github-username/ledgerly/internal/payment"
 )
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 	cfg, e := config.Load()
 	if e != nil {
 		log.Fatal(e)
@@ -37,7 +41,7 @@ func main() {
 	defer db.Close()
 	r := chi.NewRouter()
 	r.Use(cors(cfg.WebOrigin))
-	r.Use(middleware.RequestID, middleware.RealIP, middleware.Recoverer, middleware.Timeout(15*time.Second))
+	r.Use(middleware.RequestID, middleware.RealIP, middleware.Recoverer, middleware.Timeout(15*time.Second), requestLogger)
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200); _, _ = w.Write([]byte("ok")) })
 	r.Get("/readyz", func(w http.ResponseWriter, q *http.Request) {
 		ctx, cancel := context.WithTimeout(q.Context(), cfg.DBHealthTimeout)
@@ -55,6 +59,8 @@ func main() {
 	ph := paymentpkg.NewHandler(db, paymentpkg.SimulatedProvider{})
 	sh := stripepkg.NewHandler(db, cfg.StripeSecretKey, cfg.StripeWebhookSecret)
 	phd := plaidpkg.NewHandler(db, cfg.PlaidClientID, cfg.PlaidSecret, cfg.PlaidEncryptionKey, cfg.PlaidWebhookURL)
+	bh := beneficiarypkg.NewHandler(db)
+	ih := invoicepkg.NewHandler(db)
 	oh := ops.New(db)
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Route("/auth", ah.Routes)
@@ -62,9 +68,11 @@ func main() {
 		api.Group(func(p chi.Router) {
 			p.Use(authmw.Auth(cfg.JWTSecret), authmw.RequireRole("ops"))
 			p.Route("/ops", oh.Routes)
+			p.Route("/invoices", ih.Routes)
 		})
 		api.Group(func(p chi.Router) {
 			p.Use(authmw.Auth(cfg.JWTSecret), authmw.RequireRole("owner"))
+			p.Route("/invoices", ih.Routes)
 			p.Get("/integrations/status", integrationstatus.Handler(
 				cfg.StripeSecretKey, cfg.StripeWebhookSecret,
 				cfg.PlaidClientID, cfg.PlaidSecret, cfg.PlaidEncryptionKey,
@@ -73,6 +81,8 @@ func main() {
 				ac.Routes(accounts)
 				ch.Routes(accounts)
 				ph.Routes(accounts)
+				bh.Routes(accounts)
+				ih.OwnerRoutes(accounts)
 				sh.FundingRoutes(accounts)
 				phd.Routes(accounts)
 			})
@@ -80,7 +90,10 @@ func main() {
 	})
 	srv := &http.Server{Addr: ":" + cfg.Port, Handler: r, ReadHeaderTimeout: 5 * time.Second}
 	errs := make(chan error, 1)
-	go func() { log.Printf("Ledgerly API listening on :%s", cfg.Port); errs <- srv.ListenAndServe() }()
+	go func() {
+		slog.Info("Ledgerly API listening", "port", cfg.Port, "environment", cfg.AppEnv)
+		errs <- srv.ListenAndServe()
+	}()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	select {
@@ -93,8 +106,16 @@ func main() {
 	shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if e := srv.Shutdown(shut); e != nil {
-		log.Printf("shutdown: %v", e)
+		slog.Error("HTTP server shutdown failed", "error", e)
 	}
+}
+
+func requestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		next.ServeHTTP(w, r)
+		slog.Info("http request", "request_id", middleware.GetReqID(r.Context()), "method", r.Method, "path", r.URL.Path, "duration_ms", time.Since(started).Milliseconds())
+	})
 }
 
 func cors(allowedOrigin string) func(http.Handler) http.Handler {

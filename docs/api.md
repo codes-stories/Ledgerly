@@ -24,8 +24,10 @@ Base URL: `http://localhost:8080/api/v1`. Authenticated APIs require `Authorizat
 | GET | `/accounts/{accountID}/card-transactions` | List card events/transactions |
 | POST | `/accounts/{accountID}/card-transactions/{transactionID}/settle` | Settle using event ID and amount |
 | POST | `/accounts/{accountID}/card-transactions/{transactionID}/reverse` | Reverse a settled transaction using event ID |
+| POST | `/accounts/{accountID}/card-transactions/{transactionID}/cancel` | Cancel an authorization and release its hold before settlement |
 | GET / POST | `/accounts/{accountID}/payments` | List or initiate a simulated outbound payment |
 | POST | `/accounts/{accountID}/payments/{paymentID}/complete` | Simulate provider completion event |
+| POST | `/accounts/{accountID}/payments/{paymentID}/fail` | Fail a pending payment and release its reservation |
 | POST | `/accounts/{accountID}/payments/{paymentID}/return` | Simulate return and create compensating journal |
 | POST | `/accounts/{accountID}/funding/stripe/payment-intents` | Create Stripe test-mode funding PaymentIntent |
 | POST | `/webhooks/stripe` | Verify and process Stripe webhook events |

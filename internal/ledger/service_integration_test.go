@@ -145,6 +145,12 @@ func TestFundIsBalancedAndConcurrentRetryPostsOnce(t *testing.T) {
 	if journalCount != 1 || debit != 50000 || credit != 50000 {
 		t.Fatalf("expected one balanced $500 journal, count=%d debit=%d credit=%d", journalCount, debit, credit)
 	}
+	if _, err := db.Exec(ctx, `UPDATE journal_entries SET amount=1 WHERE journal_transaction_id=$1`, journalID); err == nil {
+		t.Fatal("expected posted journal entry update to be rejected")
+	}
+	if _, err := db.Exec(ctx, `DELETE FROM journal_entries WHERE journal_transaction_id=$1`, journalID); err == nil {
+		t.Fatal("expected posted journal entry deletion to be rejected")
+	}
 	if _, err := svc.Fund(ctx, uid, aid, key, 50001); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("expected changed request to conflict, got %v", err)
 	}

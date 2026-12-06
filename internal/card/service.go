@@ -200,6 +200,60 @@ func (s *Service) Reverse(ctx context.Context, user, account, transaction, event
 	return s.complete(ctx, user, account, transaction, eventID, 0, "reversal")
 }
 
+// Cancel releases an un-settled authorization hold without posting a journal.
+func (s *Service) Cancel(ctx context.Context, user, account, transaction, eventID string) (CardTransaction, error) {
+	var out CardTransaction
+	if len(eventID) < 8 || len(eventID) > 200 {
+		return out, fmt.Errorf("valid provider_event_id is required")
+	}
+	requestHash := hashRequest("cancellation", account, transaction)
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx, `SELECT ct.id::text,ct.card_id::text,ct.account_id::text,ct.merchant,ct.authorized_amount,ct.settled_amount,COALESCE(ct.settlement_journal_transaction_id::text,''),COALESCE(ct.reversal_journal_transaction_id::text,''),ct.currency,ct.status
+		FROM card_transactions ct JOIN accounts a ON a.id=ct.account_id
+		JOIN business_members bm ON bm.business_id=a.business_id
+		WHERE ct.id=$1::uuid AND ct.account_id=$2::uuid AND bm.user_id=$3::uuid AND bm.role='owner'
+		FOR UPDATE OF a,ct`, transaction, account, user).Scan(&out.ID, &out.CardID, &out.AccountID, &out.Merchant, &out.AuthorizedAmount, &out.SettledAmount, &out.SettlementJournal, &out.ReversalJournal, &out.Currency, &out.Status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return out, ErrNotFound
+	}
+	if err != nil {
+		return out, err
+	}
+	if replay, found, err := eventReplay(ctx, tx, eventID, "cancellation", requestHash); err != nil || found {
+		if err != nil {
+			return out, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return out, err
+		}
+		return replay, nil
+	}
+	if out.Status != "authorized" {
+		return out, ErrInvalidState
+	}
+	if _, err := tx.Exec(ctx, `UPDATE account_holds SET status='released',released_at=NOW() WHERE card_transaction_id=$1::uuid AND status='active'`, transaction); err != nil {
+		return out, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE card_transactions SET status='cancelled',updated_at=NOW() WHERE id=$1::uuid`, transaction); err != nil {
+		return out, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO card_events(card_transaction_id,provider_event_id,event_type,request_hash) VALUES($1::uuid,$2,'cancellation',$3)`, transaction, eventID, requestHash); err != nil {
+		return out, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0)::bigint FROM account_holds WHERE card_transaction_id=$1::uuid AND status='active'`, transaction).Scan(&out.ActiveHold); err != nil {
+		return out, err
+	}
+	out.Status = "cancelled"
+	if err := tx.Commit(ctx); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
 func (s *Service) complete(ctx context.Context, user, account, transaction, eventID string, amount int64, eventType string) (CardTransaction, error) {
 	var out CardTransaction
 	if len(eventID) < 8 || len(eventID) > 200 || (eventType == "settlement" && amount <= 0) {

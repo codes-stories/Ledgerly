@@ -40,4 +40,5 @@ An authorization reserves funds. Settlement releases its full authorization hold
 - Outbound payments use an internal provider simulator and do not transfer real funds.
 - Stripe PaymentIntents use test mode when configured. The ledger is credited only by verified `payment_intent.succeeded` webhooks.
 - Plaid uses Sandbox APIs when configured. Imported transactions are external observations and never post to the internal ledger.
-- Operations reconciliation is a heuristic over exact cents, currency, and date. A reviewer must investigate findings; case resolution only records notes and does not edit or silently correct historical entries.
+- Operations reconciliation matches exact cents, currency, and day; a one-cent/one-day near match is surfaced as a reviewer discrepancy. A reviewer must investigate findings; case resolution only records notes and does not edit or silently correct historical entries.
+- Cancelling an authorized card transaction releases the hold and does not create a ledger posting. A failed pending payout releases its hold and does not create a ledger posting. Neither operation deletes prior event history.
