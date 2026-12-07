@@ -44,3 +44,20 @@ func signedSuccessEvent(t *testing.T, eventID, paymentID, fundingID, accountID s
 	signed := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: payload, Secret: secret})
 	return payload, signed.Header
 }
+
+func signedFailureEvent(t *testing.T, eventID, paymentID, fundingID, accountID string, amount int64, secret string) ([]byte, string) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"id": eventID, "object": "event", "api_version": stripego.APIVersion, "created": time.Now().Unix(), "livemode": false,
+		"type": string(stripego.EventTypePaymentIntentPaymentFailed),
+		"data": map[string]any{"object": map[string]any{
+			"id": paymentID, "object": "payment_intent", "amount": amount, "amount_received": 0, "currency": "usd", "status": "requires_payment_method",
+			"metadata": map[string]string{"ledgerly_funding_intent_id": fundingID, "ledgerly_account_id": accountID},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: payload, Secret: secret})
+	return payload, signed.Header
+}

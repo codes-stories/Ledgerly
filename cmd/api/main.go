@@ -11,23 +11,23 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/codes-stories/ledgerly/internal/account"
+	"github.com/codes-stories/ledgerly/internal/auth"
+	beneficiarypkg "github.com/codes-stories/ledgerly/internal/beneficiary"
+	cardpkg "github.com/codes-stories/ledgerly/internal/card"
+	"github.com/codes-stories/ledgerly/internal/config"
+	dbpkg "github.com/codes-stories/ledgerly/internal/database"
+	flowpkg "github.com/codes-stories/ledgerly/internal/flow"
+	plaidpkg "github.com/codes-stories/ledgerly/internal/integrations/plaid"
+	integrationstatus "github.com/codes-stories/ledgerly/internal/integrations/status"
+	stripepkg "github.com/codes-stories/ledgerly/internal/integrations/stripe"
+	invoicepkg "github.com/codes-stories/ledgerly/internal/invoice"
+	authmw "github.com/codes-stories/ledgerly/internal/middleware"
+	ops "github.com/codes-stories/ledgerly/internal/operations"
+	paymentpkg "github.com/codes-stories/ledgerly/internal/payment"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/your-github-username/ledgerly/internal/account"
-	"github.com/your-github-username/ledgerly/internal/auth"
-	beneficiarypkg "github.com/your-github-username/ledgerly/internal/beneficiary"
-	cardpkg "github.com/your-github-username/ledgerly/internal/card"
-	"github.com/your-github-username/ledgerly/internal/config"
-	dbpkg "github.com/your-github-username/ledgerly/internal/database"
-	flowpkg "github.com/your-github-username/ledgerly/internal/flow"
-	plaidpkg "github.com/your-github-username/ledgerly/internal/integrations/plaid"
-	integrationstatus "github.com/your-github-username/ledgerly/internal/integrations/status"
-	stripepkg "github.com/your-github-username/ledgerly/internal/integrations/stripe"
-	invoicepkg "github.com/your-github-username/ledgerly/internal/invoice"
-	authmw "github.com/your-github-username/ledgerly/internal/middleware"
-	ops "github.com/your-github-username/ledgerly/internal/operations"
-	paymentpkg "github.com/your-github-username/ledgerly/internal/payment"
 )
 
 func main() {
@@ -41,6 +41,8 @@ func main() {
 		log.Fatal(e)
 	}
 	defer db.Close()
+	tol := ops.Tolerance{Cents: cfg.ReconciliationToleranceCents, Days: cfg.ReconciliationToleranceDays}
+	seedReconciliationRun(context.Background(), db, tol)
 	r := buildRouter(cfg, db)
 	srv := &http.Server{Addr: ":" + cfg.Port, Handler: r, ReadHeaderTimeout: 5 * time.Second}
 	errs := make(chan error, 1)
@@ -89,7 +91,7 @@ func buildRouter(cfg config.Config, db *pgxpool.Pool) http.Handler {
 	phd := plaidpkg.NewHandler(db, cfg.PlaidClientID, cfg.PlaidSecret, cfg.PlaidEncryptionKey, cfg.PlaidWebhookURL)
 	bh := beneficiarypkg.NewHandler(db)
 	ih := invoicepkg.NewHandler(db)
-	oh := ops.New(db)
+	oh := ops.New(db, ops.Tolerance{Cents: cfg.ReconciliationToleranceCents, Days: cfg.ReconciliationToleranceDays})
 	fh := flowpkg.NewHandler(db)
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Route("/auth", ah.Routes)
@@ -180,4 +182,30 @@ func cors(allowedOrigin string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// seedReconciliationRun runs the reconciliation engine once at startup when no
+// run exists yet, so operators can inspect results read-only without any
+// mutation endpoint. Failures are logged and never fatal: reconciliation is an
+// inspection aid, not a startup dependency.
+func seedReconciliationRun(ctx context.Context, db *pgxpool.Pool, tol ops.Tolerance) {
+	var runs int64
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM reconciliation_runs`).Scan(&runs); err != nil {
+		slog.Error("reconciliation startup check failed", "error", err)
+		return
+	}
+	if runs > 0 {
+		return
+	}
+	var uid string
+	if err := db.QueryRow(ctx, `SELECT id::text FROM users WHERE role='ops' ORDER BY created_at LIMIT 1`).Scan(&uid); err != nil {
+		slog.Warn("reconciliation startup skipped: no ops user", "error", err)
+		return
+	}
+	runID, findings, summary, err := ops.RunReconciliation(ctx, db, uid, tol)
+	if err != nil {
+		slog.Error("reconciliation startup run failed", "error", err)
+		return
+	}
+	slog.Info("reconciliation startup run completed", "run_id", runID, "findings", findings, "summary", summary)
 }

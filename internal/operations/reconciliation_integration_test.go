@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
+	authmw "github.com/codes-stories/ledgerly/internal/middleware"
+	tokenpkg "github.com/codes-stories/ledgerly/internal/token"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	authmw "github.com/your-github-username/ledgerly/internal/middleware"
-	tokenpkg "github.com/your-github-username/ledgerly/internal/token"
 )
 
 func TestReconciliationFindsExactNearDuplicateStatusAndMissingExternal(t *testing.T) {
@@ -49,7 +49,7 @@ func TestReconciliationFindsExactNearDuplicateStatusAndMissingExternal(t *testin
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, name := range []string{"000001_init.up.sql", "000002_ledger.up.sql", "000003_user_roles.up.sql", "000004_cards.up.sql", "000005_payments.up.sql", "000006_stripe_funding.up.sql", "000007_plaid.up.sql", "000008_operations.up.sql", "000009_lifecycle_failures.up.sql", "000010_recipient_settlement_invoice.up.sql", "000011_receiver_settlement.up.sql"} {
+		for _, name := range []string{"000001_init.up.sql", "000002_ledger.up.sql", "000003_user_roles.up.sql", "000004_cards.up.sql", "000005_payments.up.sql", "000006_stripe_funding.up.sql", "000007_plaid.up.sql", "000008_operations.up.sql", "000009_lifecycle_failures.up.sql", "000010_recipient_settlement_invoice.up.sql", "000011_receiver_settlement.up.sql", "000012_reconciliation_classification.up.sql"} {
 		sql, err := os.ReadFile("../../migrations/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -104,6 +104,8 @@ func TestReconciliationFindsExactNearDuplicateStatusAndMissingExternal(t *testin
 	}
 	createJournal("OPS-EXACT-"+accountID, 6500)
 	createJournal("OPS-MISSING-"+accountID, 1234)
+	createJournal("OPS-DUP-A-"+accountID, 8888)
+	createJournal("OPS-DUP-B-"+accountID, 8888)
 	insertExternal := func(providerID string, cents int64, date string, pending bool, status string) {
 		t.Helper()
 		if _, err := db.Exec(ctx, `INSERT INTO external_transactions(external_bank_account_id,provider_transaction_id,amount,currency,name,transaction_date,is_pending,status) VALUES($1,$2,$3,'USD','Test merchant',$4::date,$5,$6)`, bankAccountID, providerID, cents, date, pending, status); err != nil {
@@ -113,6 +115,7 @@ func TestReconciliationFindsExactNearDuplicateStatusAndMissingExternal(t *testin
 	insertExternal("external-exact", 6500, day, false, "posted")
 	insertExternal("external-status", 6500, day, true, "pending")
 	insertExternal("external-near", 6499, tomorrow, false, "posted")
+	insertExternal("external-date", 6500, tomorrow, false, "posted")
 	insertExternal("external-dupe-a", 7777, day, false, "posted")
 	insertExternal("external-dupe-b", 7777, day, false, "posted")
 
@@ -125,7 +128,7 @@ func TestReconciliationFindsExactNearDuplicateStatusAndMissingExternal(t *testin
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Group(func(ops chi.Router) {
 			ops.Use(authmw.Auth(secret), authmw.RequireRole("ops"))
-			ops.Route("/ops", New(db).Routes)
+			ops.Route("/ops", New(db, DefaultTolerance).Routes)
 		})
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/ops/reconciliation/runs", strings.NewReader("{}"))
@@ -136,14 +139,19 @@ func TestReconciliationFindsExactNearDuplicateStatusAndMissingExternal(t *testin
 		t.Fatalf("reconciliation run: status=%d body=%s", response.Code, response.Body.String())
 	}
 	var result struct {
-		RunID    string `json:"run_id"`
-		Findings int    `json:"findings"`
+		RunID    string         `json:"run_id"`
+		Findings int            `json:"findings"`
+		Summary  map[string]any `json:"summary"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Findings < 5 {
-		t.Fatalf("expected status, near-match, duplicates and missing records; got %d findings", result.Findings)
+	if result.Findings < 8 {
+		t.Fatalf("expected status, near, date, duplicates and missing records; got %d findings", result.Findings)
+	}
+	matched, ok := result.Summary["matched"].(float64)
+	if !ok || matched < 1 {
+		t.Fatalf("expected at least one matched external transaction, summary=%v", result.Summary)
 	}
 	var classified []string
 	rows, err := db.Query(ctx, `SELECT DISTINCT discrepancy_type FROM reconciliation_cases WHERE run_id=$1::uuid`, result.RunID)
@@ -160,17 +168,49 @@ func TestReconciliationFindsExactNearDuplicateStatusAndMissingExternal(t *testin
 	}
 	rows.Close()
 	joined := "," + strings.Join(classified, ",") + ","
-	for _, expected := range []string{"status_mismatch", "amount_mismatch", "duplicate_external", "missing_external"} {
+	for _, expected := range []string{"status_mismatch", "amount_mismatch", "date_mismatch", "duplicate_external", "duplicate_internal", "missing_external"} {
 		if !strings.Contains(joined, ","+expected+",") {
 			t.Fatalf("missing %s in reconciliation classifications %v", expected, classified)
 		}
+	}
+	if strings.Contains(joined, ",missing_internal,") {
+		t.Fatalf("unexpected missing_internal classification %v", classified)
 	}
 	var nearSummary string
 	if err := db.QueryRow(ctx, `SELECT summary FROM reconciliation_cases WHERE run_id=$1::uuid AND discrepancy_type='amount_mismatch' LIMIT 1`, result.RunID).Scan(&nearSummary); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(nearSummary, "6499") || !strings.Contains(nearSummary, "6500") || !strings.Contains(nearSummary, "one calendar day") {
+	if !strings.Contains(nearSummary, "6499") || !strings.Contains(nearSummary, "6500") || !strings.Contains(nearSummary, "at most 1 cent(s)") || !strings.Contains(nearSummary, "at most 1 day(s)") {
 		t.Fatalf("near match summary lacks comparison evidence: %s", nearSummary)
+	}
+	var dateSummary string
+	if err := db.QueryRow(ctx, `SELECT summary FROM reconciliation_cases WHERE run_id=$1::uuid AND discrepancy_type='date_mismatch' LIMIT 1`, result.RunID).Scan(&dateSummary); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(dateSummary, "Amounts match exactly") {
+		t.Fatalf("date mismatch summary lacks exact-amount evidence: %s", dateSummary)
+	}
+	var dupSummary string
+	if err := db.QueryRow(ctx, `SELECT summary FROM reconciliation_cases WHERE run_id=$1::uuid AND discrepancy_type='duplicate_internal' LIMIT 1`, result.RunID).Scan(&dupSummary); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(dupSummary, "Duplicate internal postings") {
+		t.Fatalf("duplicate internal summary unexpected: %s", dupSummary)
+	}
+
+	// The read-only runs endpoint returns the persisted run with its summary.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/ops/reconciliation/runs", nil)
+	getReq.Header.Set("Authorization", "Bearer "+jwt)
+	getResp := httptest.NewRecorder()
+	r.ServeHTTP(getResp, getReq)
+	if getResp.Code != http.StatusOK {
+		t.Fatalf("list runs: status=%d body=%s", getResp.Code, getResp.Body.String())
+	}
+	if !strings.Contains(getResp.Body.String(), result.RunID) {
+		t.Fatalf("list runs missing run %s: %s", result.RunID, getResp.Body.String())
+	}
+	if !strings.Contains(getResp.Body.String(), `"matched"`) {
+		t.Fatalf("list runs missing matched summary: %s", getResp.Body.String())
 	}
 }
 

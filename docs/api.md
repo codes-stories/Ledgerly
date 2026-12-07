@@ -63,6 +63,7 @@ The ops role is **read-only**: every mutation (`POST`/`PUT`/`PATCH`/`DELETE`) un
 | GET | `/ops/payments/{paymentID}/flow` | Read-only payment flow graph |
 | GET | `/ops/transactions/{transactionID}/flow` | Read-only transaction flow graph |
 | GET | `/ops/webhooks`, `/ops/external-transactions` | Inspect provider event records and Plaid imports |
+| GET | `/ops/reconciliation/runs` | Recent reconciliation runs with per-classification summaries including matched counts (read-only) |
 | GET | `/ops/reconciliation/cases` | Review persisted findings (read-only) |
 | GET | `/ops/audit` | Review reviewer actions |
 

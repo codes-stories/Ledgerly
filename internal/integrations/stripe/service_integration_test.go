@@ -14,10 +14,14 @@ import (
 	stripego "github.com/stripe/stripe-go/v87"
 )
 
-type fakeGateway struct{ intent *stripego.PaymentIntent }
+type fakeGateway struct {
+	intent  *stripego.PaymentIntent
+	created int
+}
 
 func (g *fakeGateway) CreatePaymentIntent(_ context.Context, params *stripego.PaymentIntentCreateParams) (*stripego.PaymentIntent, error) {
-	g.intent = &stripego.PaymentIntent{ID: "pi_test_ledgerly", Amount: *params.Amount, Currency: stripego.Currency(*params.Currency), ClientSecret: "pi_test_secret", Metadata: params.Metadata}
+	g.created++
+	g.intent = &stripego.PaymentIntent{ID: fmt.Sprintf("pi_test_ledgerly_%d", g.created), Amount: *params.Amount, Currency: stripego.Currency(*params.Currency), ClientSecret: "pi_test_secret", Metadata: params.Metadata}
 	return g.intent, nil
 }
 func (g *fakeGateway) RetrievePaymentIntent(context.Context, string) (*stripego.PaymentIntent, error) {
@@ -121,6 +125,39 @@ func TestVerifiedStripeFundingWebhookPostsExactlyOnce(t *testing.T) {
 	}
 	if balance != 50000 || journalCount != 1 || debits != 50000 || credits != 50000 {
 		t.Fatalf("verified webhook must post one balanced $500 funding: balance=%d journals=%d debit=%d credit=%d", balance, journalCount, debits, credits)
+	}
+
+	// Failed payment events mark the funding intent failed without posting a journal.
+	failedFunding, err := svc.CreateFundingIntent(ctx, uid, aid, "stripe-funding-test-002", 25000)
+	if err != nil || failedFunding.Status != "pending" {
+		t.Fatalf("create second funding intent: result=%+v err=%v", failedFunding, err)
+	}
+	failedPayload, failedSignature := signedFailureEvent(t, "evt_stripe_failed_001", failedFunding.StripePaymentID, failedFunding.ID, aid, 25000, secret)
+	if err := svc.ProcessWebhook(ctx, failedPayload, failedSignature); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ProcessWebhook(ctx, failedPayload, failedSignature); err != nil {
+		t.Fatal(err)
+	}
+	var failedStatus, failedJournal *string
+	if err := db.QueryRow(ctx, `SELECT status, journal_transaction_id::text FROM funding_intents WHERE id=$1::uuid`, failedFunding.ID).Scan(&failedStatus, &failedJournal); err != nil {
+		t.Fatal(err)
+	}
+	if failedStatus == nil || *failedStatus != "failed" || failedJournal != nil {
+		t.Fatalf("failed webhook must mark intent failed without a journal: status=%v journal=%v", failedStatus, failedJournal)
+	}
+	var finalBalance, finalJournals int64
+	if err := db.QueryRow(ctx, `SELECT COALESCE(SUM(CASE WHEN je.direction=la.normal_balance THEN je.amount ELSE -je.amount END),0)::bigint
+		FROM ledger_accounts la LEFT JOIN journal_entries je ON je.ledger_account_id=la.id
+		LEFT JOIN journal_transactions jt ON jt.id=je.journal_transaction_id AND jt.status='posted'
+		WHERE la.account_id=$1::uuid AND (je.id IS NULL OR jt.id IS NOT NULL)`, aid).Scan(&finalBalance); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM journal_transactions WHERE transaction_type='stripe_funding'`).Scan(&finalJournals); err != nil {
+		t.Fatal(err)
+	}
+	if finalBalance != 50000 || finalJournals != 1 {
+		t.Fatalf("failed event must not move the ledger: balance=%d journals=%d", finalBalance, finalJournals)
 	}
 }
 

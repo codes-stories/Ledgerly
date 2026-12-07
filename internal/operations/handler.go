@@ -1,22 +1,26 @@
 package operations
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/codes-stories/ledgerly/internal/middleware"
+	taxpkg "github.com/codes-stories/ledgerly/internal/tax"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/your-github-username/ledgerly/internal/middleware"
-	taxpkg "github.com/your-github-username/ledgerly/internal/tax"
 )
 
-type Handler struct{ db *pgxpool.Pool }
+type Handler struct {
+	db        *pgxpool.Pool
+	tolerance Tolerance
+}
 
-func New(db *pgxpool.Pool) *Handler { return &Handler{db: db} }
+func New(db *pgxpool.Pool, tol Tolerance) *Handler { return &Handler{db: db, tolerance: tol} }
 
 func (h *Handler) Routes(r chi.Router) {
 	r.Get("/overview", h.overview)
@@ -38,6 +42,7 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Get("/webhooks", h.webhooks)
 	r.Get("/external-transactions", h.externalTransactions)
 	r.Post("/reconciliation/runs", h.runReconciliation)
+	r.Get("/reconciliation/runs", h.runs)
 	r.Get("/reconciliation/cases", h.cases)
 	r.Post("/reconciliation/cases/{caseID}/resolve", h.resolveCase)
 	r.Get("/audit", h.audit)
@@ -159,7 +164,7 @@ func (h *Handler) settlementAction(w http.ResponseWriter, r *http.Request) {
 		fail(w)
 		return
 	}
-	if err := audit(r, tx, uid, "settlement."+in.Action, "settlement_record", id, map[string]string{"reason": strings.TrimSpace(in.Reason), "evidence_reference": strings.TrimSpace(in.EvidenceReference), "payment_id": paymentID}); err != nil {
+	if err := audit(r.Context(), tx, uid, "settlement."+in.Action, "settlement_record", id, map[string]string{"reason": strings.TrimSpace(in.Reason), "evidence_reference": strings.TrimSpace(in.EvidenceReference), "payment_id": paymentID}); err != nil {
 		fail(w)
 		return
 	}
@@ -298,7 +303,7 @@ func (h *Handler) configureTaxRule(w http.ResponseWriter, r *http.Request) {
 		fail(w)
 		return
 	}
-	if err := audit(r, tx, uid, "tax_rule.configure", "tax_rule_version", versionID, map[string]any{"jurisdiction": in.JurisdictionCode, "rule_key": in.RuleKey, "version": version, "basis_points": in.RateBasisPoints, "tax_basis": in.TaxBasis}); err != nil {
+	if err := audit(r.Context(), tx, uid, "tax_rule.configure", "tax_rule_version", versionID, map[string]any{"jurisdiction": in.JurisdictionCode, "rule_key": in.RuleKey, "version": version, "basis_points": in.RateBasisPoints, "tax_basis": in.TaxBasis}); err != nil {
 		fail(w)
 		return
 	}
@@ -505,61 +510,44 @@ func (h *Handler) externalTransactions(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) runReconciliation(w http.ResponseWriter, r *http.Request) {
 	uid, _ := middleware.UserID(r.Context())
-	tx, err := h.db.Begin(r.Context())
+	runID, findings, summary, err := RunReconciliation(r.Context(), h.db, uid, h.tolerance)
 	if err != nil {
 		fail(w)
 		return
 	}
-	defer tx.Rollback(r.Context())
-	var runID string
-	if err = tx.QueryRow(r.Context(), `INSERT INTO reconciliation_runs(started_by,status) VALUES($1::uuid,'completed') RETURNING id::text`, uid).Scan(&runID); err != nil {
-		fail(w)
-		return
-	}
-	// Match imported expenses to customer ledger debits. Exact matches use cents, currency, and day;
-	// a one-cent/one-day near match is surfaced as a reviewer case rather than auto-accepted.
-	_, err = tx.Exec(r.Context(), `INSERT INTO reconciliation_cases(run_id,account_id,external_transaction_id,journal_transaction_id,discrepancy_type,summary)
-SELECT $1::uuid,pi.account_id,et.id,COALESCE(exact.journal_id,near.journal_id),
-CASE WHEN et.status='pending' AND exact.journal_id IS NOT NULL THEN 'status_mismatch' WHEN dup.n>1 THEN 'duplicate_external' WHEN exact.journal_id IS NOT NULL THEN 'duplicate_external' WHEN near.journal_id IS NOT NULL THEN 'amount_mismatch' ELSE 'missing_internal' END,
-CASE WHEN et.status='pending' AND exact.journal_id IS NOT NULL THEN 'External transaction is pending while a matching internal journal is posted.' WHEN dup.n>1 OR exact.journal_id IS NOT NULL THEN 'Multiple imported external records match this posted internal ledger transaction.' WHEN near.journal_id IS NOT NULL THEN 'Near match for review: external '||abs(et.amount)::text||' cents on '||et.transaction_date::text||'; internal '||near.amount::text||' cents posted on '||near.posted_on::text||'. Matching tolerance is at most one cent and one calendar day.' ELSE 'No posted internal transaction matches the external amount, currency, and date.' END
-FROM external_transactions et JOIN external_bank_accounts eba ON eba.id=et.external_bank_account_id JOIN plaid_items pi ON pi.id=eba.plaid_item_id
-LEFT JOIN LATERAL (SELECT jt.id journal_id FROM journal_transactions jt JOIN journal_entries je ON je.journal_transaction_id=jt.id JOIN ledger_accounts la ON la.id=je.ledger_account_id WHERE jt.status='posted' AND la.account_id=pi.account_id AND je.currency=et.currency AND je.amount=abs(et.amount) AND jt.created_at::date=et.transaction_date AND la.normal_balance<>je.direction ORDER BY jt.created_at LIMIT 1) exact ON TRUE
-LEFT JOIN LATERAL (SELECT jt.id journal_id,je.amount,jt.created_at::date posted_on FROM journal_transactions jt JOIN journal_entries je ON je.journal_transaction_id=jt.id JOIN ledger_accounts la ON la.id=je.ledger_account_id WHERE jt.status='posted' AND la.account_id=pi.account_id AND je.currency=et.currency AND abs(je.amount-abs(et.amount))<=1 AND jt.created_at::date BETWEEN et.transaction_date-1 AND et.transaction_date+1 AND NOT (je.amount=abs(et.amount) AND jt.created_at::date=et.transaction_date) AND la.normal_balance<>je.direction ORDER BY abs(je.amount-abs(et.amount)),abs(jt.created_at::date-et.transaction_date),jt.created_at LIMIT 1) near ON TRUE
-LEFT JOIN LATERAL (SELECT COUNT(*)::bigint n FROM external_transactions dupe JOIN external_bank_accounts dba ON dba.id=dupe.external_bank_account_id WHERE dba.plaid_item_id=pi.id AND dupe.status='posted' AND dupe.currency=et.currency AND dupe.amount=et.amount AND dupe.transaction_date=et.transaction_date) dup ON TRUE
-WHERE et.status IN ('posted','pending') AND (exact.journal_id IS NULL OR dup.n>1 OR (et.status='pending' AND exact.journal_id IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM reconciliation_cases rc WHERE rc.external_transaction_id=et.id AND rc.status<>'resolved')`, runID)
+	write(w, 201, map[string]any{"run_id": runID, "findings": findings, "status": "completed", "summary": summary})
+}
+
+// runs lists persisted reconciliation runs with their classification summaries
+// so operators can inspect results read-only.
+func (h *Handler) runs(w http.ResponseWriter, r *http.Request) {
+	rows, err := h.db.Query(r.Context(), `SELECT id::text,status,findings,summary,created_at FROM reconciliation_runs ORDER BY created_at DESC LIMIT 20`)
 	if err != nil {
 		fail(w)
 		return
 	}
-	_, err = tx.Exec(r.Context(), `INSERT INTO reconciliation_cases(run_id,account_id,journal_transaction_id,discrepancy_type,summary)
-SELECT $1::uuid,la.account_id,jt.id,'missing_external','No imported external transaction matches this posted card settlement or outbound payment.'
-FROM journal_transactions jt JOIN journal_entries je ON je.journal_transaction_id=jt.id JOIN ledger_accounts la ON la.id=je.ledger_account_id
-WHERE jt.status='posted' AND jt.transaction_type IN ('card_settlement','outbound_payment') AND la.account_id IS NOT NULL AND je.direction<>la.normal_balance
-AND EXISTS(SELECT 1 FROM plaid_items pi WHERE pi.account_id=la.account_id AND pi.status='active')
-AND NOT EXISTS(SELECT 1 FROM external_transactions et JOIN external_bank_accounts eba ON eba.id=et.external_bank_account_id JOIN plaid_items pi ON pi.id=eba.plaid_item_id WHERE pi.account_id=la.account_id AND et.status='posted' AND et.currency=je.currency AND abs(et.amount)=je.amount AND et.transaction_date=jt.created_at::date)
-AND NOT EXISTS(SELECT 1 FROM reconciliation_cases rc WHERE rc.journal_transaction_id=jt.id AND rc.status<>'resolved')`, runID)
-	if err != nil {
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var id, status string
+		var findings int64
+		var summary []byte
+		var created any
+		if err := rows.Scan(&id, &status, &findings, &summary, &created); err != nil {
+			fail(w)
+			return
+		}
+		parsed := map[string]any{}
+		if len(summary) > 0 {
+			_ = json.Unmarshal(summary, &parsed)
+		}
+		out = append(out, map[string]any{"id": id, "status": status, "findings": findings, "summary": parsed, "created_at": created})
+	}
+	if rows.Err() != nil {
 		fail(w)
 		return
 	}
-	var findings int64
-	if err = tx.QueryRow(r.Context(), `SELECT COUNT(*) FROM reconciliation_cases WHERE run_id=$1::uuid`, runID).Scan(&findings); err != nil {
-		fail(w)
-		return
-	}
-	if _, err = tx.Exec(r.Context(), `UPDATE reconciliation_runs SET findings=$2 WHERE id=$1::uuid`, runID, findings); err != nil {
-		fail(w)
-		return
-	}
-	if err = audit(r, tx, uid, "reconciliation.run", "reconciliation_run", runID, map[string]int64{"findings": findings}); err != nil {
-		fail(w)
-		return
-	}
-	if err = tx.Commit(r.Context()); err != nil {
-		fail(w)
-		return
-	}
-	write(w, 201, map[string]any{"run_id": runID, "findings": findings, "status": "completed"})
+	write(w, 200, map[string]any{"runs": out})
 }
 
 func (h *Handler) cases(w http.ResponseWriter, r *http.Request) {
@@ -616,7 +604,7 @@ func (h *Handler) resolveCase(w http.ResponseWriter, r *http.Request) {
 		fail(w)
 		return
 	}
-	if err = audit(r, tx, uid, "reconciliation_case.resolve", "reconciliation_case", id, map[string]string{"notes": in.Notes}); err != nil {
+	if err = audit(r.Context(), tx, uid, "reconciliation_case.resolve", "reconciliation_case", id, map[string]string{"notes": in.Notes}); err != nil {
 		fail(w)
 		return
 	}
@@ -655,12 +643,12 @@ func (h *Handler) audit(w http.ResponseWriter, r *http.Request) {
 	write(w, 200, map[string]any{"audit_logs": out})
 }
 
-func audit(r *http.Request, tx pgx.Tx, uid, action, entity, id string, details any) error {
+func audit(ctx context.Context, tx pgx.Tx, uid, action, entity, id string, details any) error {
 	raw, e := json.Marshal(details)
 	if e != nil {
 		return e
 	}
-	_, e = tx.Exec(r.Context(), `INSERT INTO audit_logs(actor_user_id,action,entity_type,entity_id,details) VALUES($1::uuid,$2,$3,$4,$5::jsonb)`, uid, action, entity, id, string(raw))
+	_, e = tx.Exec(ctx, `INSERT INTO audit_logs(actor_user_id,action,entity_type,entity_id,details) VALUES($1::uuid,$2,$3,$4,$5::jsonb)`, uid, action, entity, id, string(raw))
 	return e
 }
 func fail(w http.ResponseWriter) {

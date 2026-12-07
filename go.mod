@@ -1,4 +1,4 @@
-module github.com/your-github-username/ledgerly
+module github.com/codes-stories/ledgerly
 
 go 1.24.0
 

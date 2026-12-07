@@ -5,10 +5,10 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/codes-stories/ledgerly/internal/ledger"
+	"github.com/codes-stories/ledgerly/internal/middleware"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/your-github-username/ledgerly/internal/ledger"
-	"github.com/your-github-username/ledgerly/internal/middleware"
 )
 
 type Handler struct{ s *ledger.Service }

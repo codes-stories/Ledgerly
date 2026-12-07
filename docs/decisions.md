@@ -35,6 +35,6 @@
 - Plaid uses official plaid-go v51 Sandbox APIs. Access tokens use AES-GCM encryption at rest. Imported external transactions remain separate from customer ledger postings.
 
 ## 2026-12-05 — Phases 7–9
-- Operations review is protected by the signed `ops` role. Reviewers can resolve reconciliation findings only by recording notes; journal history is not editable from the review API.
+- Operations review is protected by the signed `ops` role and is strictly read-only: all non-GET requests under `/ops/*` return HTTP 403. Reviewers inspect reconciliation findings and audit entries but cannot resolve cases or edit any record; journal history is not editable from the review API.
 - Current reconciliation candidate matching uses amount in cents, currency, and transaction date, and is explicitly a human-review aid because imported provider references do not establish an internal transaction identity.
 - Owner and ops screens use backend APIs. Authentication tokens are held in browser local storage for this demo; production deployment should move to a secure server-managed session.

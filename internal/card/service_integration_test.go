@@ -10,9 +10,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/codes-stories/ledgerly/internal/ledger"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/your-github-username/ledgerly/internal/ledger"
 )
 
 func TestAuthorizationPartialSettlementAndReversal(t *testing.T) {

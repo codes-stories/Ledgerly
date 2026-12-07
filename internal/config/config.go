@@ -15,6 +15,7 @@ type Config struct {
 	PlaidClientID, PlaidSecret, PlaidEncryptionKey, PlaidWebhookURL string
 	DBMaxConns, DBMinConns                                          int32
 	DBMaxConnLifetime, DBHealthTimeout                              time.Duration
+	ReconciliationToleranceCents, ReconciliationToleranceDays       int64
 }
 
 func Load() (Config, error) {
@@ -42,6 +43,19 @@ func Load() (Config, error) {
 	if c.DBMaxConns < 1 || c.DBMinConns < 0 || c.DBMinConns > c.DBMaxConns {
 		return c, fmt.Errorf("invalid database pool limits")
 	}
+	var ie error
+	if c.ReconciliationToleranceCents, ie = int64Env("RECONCILIATION_TOLERANCE_CENTS", 1); ie != nil {
+		return c, ie
+	}
+	if c.ReconciliationToleranceDays, ie = int64Env("RECONCILIATION_TOLERANCE_DAYS", 1); ie != nil {
+		return c, ie
+	}
+	if c.ReconciliationToleranceCents < 0 || c.ReconciliationToleranceCents > 100 {
+		return c, fmt.Errorf("RECONCILIATION_TOLERANCE_CENTS must be between 0 and 100")
+	}
+	if c.ReconciliationToleranceDays < 0 || c.ReconciliationToleranceDays > 30 {
+		return c, fmt.Errorf("RECONCILIATION_TOLERANCE_DAYS must be between 0 and 30")
+	}
 	return c, nil
 }
 func get(k, d string) string {
@@ -60,6 +74,17 @@ func intEnv(k string, d int32) (int32, error) {
 		return 0, fmt.Errorf("%s: %w", k, e)
 	}
 	return int32(n), nil
+}
+func int64Env(k string, d int64) (int64, error) {
+	v := os.Getenv(k)
+	if v == "" {
+		return d, nil
+	}
+	n, e := strconv.ParseInt(v, 10, 64)
+	if e != nil {
+		return 0, fmt.Errorf("%s: %w", k, e)
+	}
+	return n, nil
 }
 func durEnv(k string, d time.Duration) (time.Duration, error) {
 	v := os.Getenv(k)

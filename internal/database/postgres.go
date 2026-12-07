@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/codes-stories/ledgerly/internal/config"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/your-github-username/ledgerly/internal/config"
 )
 
 func NewPool(ctx context.Context, c config.Config) (*pgxpool.Pool, error) {

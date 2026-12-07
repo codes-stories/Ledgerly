@@ -8,7 +8,7 @@ Ledgerly is a simulated, ledger-driven business finance platform. It uses fictio
 - Card authorizations can be cancelled before settlement, releasing holds without a journal. Concurrent duplicate settlement requests post one debit only.
 - Simulated outbound payments support pending, completed, failed, and returned states. Failure releases the reservation; returns post an auditable compensating journal.
 - Owner UI: responsive API-backed dashboard, activity details, CSV statement, card lifecycle controls, payment tracking, Stripe Elements funding flow, and Plaid Link/import activity.
-- Operations UI: separate role-gated workspace with account and business views, searchable/paginated records, reconciliation, case resolution, webhook/external activity, and audit review.
+- Operations UI: separate role-gated workspace with account and business views, searchable/paginated records, read-only reconciliation findings, webhook/external activity, and audit review. The operations role is strictly read-only — every mutation returns HTTP 403.
 - Backend login and role enforcement are server-side. Owner account APIs verify business membership; operations APIs require the `ops` role.
 - Sandbox credentials and provider event verification remain operator setup work. See [roadmap](docs/roadmap.md) and [integration setup](docs/integrations.md).
 
@@ -46,8 +46,8 @@ Open the Next.js dashboard at `http://localhost:3000`. Compose starts the produc
 The UI has direct route URLs for each major screen. Sign in first; owner routes require an owner session and operations routes require the operations demo session.
 
 - Authentication: `/login`, `/register`
-- Owner: `/business/overview`, `/business/account`, `/business/transactions`, `/business/transactions/{transactionID}`, `/business/cards`, `/business/payments`, `/business/statement`, `/business/connections`
-- Operations: `/operations/overview`, `/operations/businesses`, `/operations/accounts`, `/operations/transactions`, `/operations/cards`, `/operations/payments`, `/operations/reconciliation`, `/operations/investigations`, `/operations/webhooks`, `/operations/external-records`, `/operations/audit`
+- Owner: `/business/overview`, `/business/account`, `/business/account/{id}`, `/business/activity`, `/business/transactions`, `/business/transactions/{id}`, `/business/cards`, `/business/payments`, `/business/payments/{id}`, `/business/received`, `/business/received/{id}`, `/business/flow`, `/business/statement`, `/business/connections`
+- Operations (read-only): `/operations/overview`, `/operations/businesses`, `/operations/businesses/{id}`, `/operations/accounts`, `/operations/accounts/{id}`, `/operations/transactions`, `/operations/transactions/{id}`, `/operations/cards`, `/operations/cards/{id}`, `/operations/payments`, `/operations/payments/{id}`, `/operations/users`, `/operations/users/{id}`, `/operations/reconciliation`, `/operations/investigations`, `/operations/webhooks`, `/operations/external-records`, `/operations/audit`
 
 ## Plaid Sandbox import
 

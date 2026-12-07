@@ -484,7 +484,9 @@ func (h *Handler) transactionDetail(w http.ResponseWriter, r *http.Request) {
 			fail(w)
 			return
 		}
-		related["payment"] = detail
+		if inner, ok := detail["payment"]; ok {
+			related["payment"] = inner
+		}
 	}
 	var returnID *string
 	err = h.db.QueryRow(r.Context(), `SELECT id::text FROM payment_returns WHERE journal_transaction_id=$1::uuid LIMIT 1`, journalID).Scan(&returnID)
@@ -663,7 +665,7 @@ func (h *Handler) paymentDetail(ctx context.Context, paymentID string) (map[stri
 	if err := settlementRows.Err(); err != nil {
 		return nil, err
 	}
-	returnRows, err := h.db.Query(ctx, `SELECT r.id::text,r.reference,r.amount,r.currency,r.created_at,p.reference
+	returnRows, err := h.db.Query(ctx, `SELECT r.id::text,r.reference,r.amount,r.currency,r.created_at,p.reference,r.journal_transaction_id::text
 		FROM payment_returns r JOIN payments p ON p.id=r.payment_id
 		WHERE r.payment_id=$1::uuid ORDER BY r.created_at`, paymentID)
 	if err != nil {
@@ -672,14 +674,15 @@ func (h *Handler) paymentDetail(ctx context.Context, paymentID string) (map[stri
 	defer returnRows.Close()
 	returns := []map[string]any{}
 	for returnRows.Next() {
-		var rid, rreference, rcurrency, paymentReference string
+		var rid, rreference, rcurrency, paymentReference, retJournalID string
 		var amountCents int64
 		var rcreated any
-		if err := returnRows.Scan(&rid, &rreference, &amountCents, &rcurrency, &rcreated, &paymentReference); err != nil {
+		if err := returnRows.Scan(&rid, &rreference, &amountCents, &rcurrency, &rcreated, &paymentReference, &retJournalID); err != nil {
 			return nil, err
 		}
 		returns = append(returns, map[string]any{"id": rid, "reference": rreference, "amount_cents": amountCents,
-			"currency": rcurrency, "created_at": rcreated, "payment_reference": paymentReference})
+			"currency": rcurrency, "created_at": rcreated, "payment_reference": paymentReference,
+			"journal_transaction_id": retJournalID})
 	}
 	if err := returnRows.Err(); err != nil {
 		return nil, err

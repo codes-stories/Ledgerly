@@ -6,10 +6,10 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/codes-stories/ledgerly/internal/middleware"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/your-github-username/ledgerly/internal/middleware"
 )
 
 // Handler exposes read-only financial flow endpoints for business owners and

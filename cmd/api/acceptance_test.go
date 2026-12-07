@@ -18,14 +18,14 @@ import (
 	"testing"
 	"time"
 
+	beneficiarypkg "github.com/codes-stories/ledgerly/internal/beneficiary"
+	"github.com/codes-stories/ledgerly/internal/config"
+	flowpkg "github.com/codes-stories/ledgerly/internal/flow"
+	"github.com/codes-stories/ledgerly/internal/ledger"
+	paymentpkg "github.com/codes-stories/ledgerly/internal/payment"
+	tokenpkg "github.com/codes-stories/ledgerly/internal/token"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	beneficiarypkg "github.com/your-github-username/ledgerly/internal/beneficiary"
-	"github.com/your-github-username/ledgerly/internal/config"
-	flowpkg "github.com/your-github-username/ledgerly/internal/flow"
-	"github.com/your-github-username/ledgerly/internal/ledger"
-	paymentpkg "github.com/your-github-username/ledgerly/internal/payment"
-	tokenpkg "github.com/your-github-username/ledgerly/internal/token"
 )
 
 // Acceptance suite for receiver-controlled settlement, OPERATIONS read-only
@@ -95,6 +95,7 @@ func TestAcceptance(t *testing.T) {
 		"000004_cards.up.sql", "000005_payments.up.sql", "000006_stripe_funding.up.sql",
 		"000007_plaid.up.sql", "000008_operations.up.sql", "000009_lifecycle_failures.up.sql",
 		"000010_recipient_settlement_invoice.up.sql", "000011_receiver_settlement.up.sql",
+		"000012_reconciliation_classification.up.sql",
 	} {
 		sql, err := os.ReadFile("../../migrations/" + name)
 		if err != nil {
@@ -129,6 +130,7 @@ func TestAcceptance(t *testing.T) {
 	t.Run("partial then full settlement on second payment", env.testPartialSettlement)
 	t.Run("concurrent settlements cannot over-allocate", env.testConcurrentSettlement)
 	t.Run("configured tax rule applies through engine", env.testTaxRule)
+	t.Run("invoice creation applies configured tax and supports review", env.testInvoice)
 	t.Run("operations mutations are rejected with 403", env.testOpsReadOnly)
 	t.Run("operations user explorer", env.testOpsExplorer)
 	t.Run("shared flow visualizations", env.testFlow)
@@ -699,6 +701,94 @@ func (e *acceptanceEnv) testTaxRule(t *testing.T) {
 	// Deactivate the rule so it cannot leak into any later assertions.
 	if _, err := e.db.Exec(ctx, `UPDATE tax_rule_versions SET active=false FROM tax_rules r WHERE tax_rule_versions.tax_rule_id=r.id AND r.rule_key='settlement_tax'`); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// --- 8b. invoice creation, tax snapshot and review -------------------------
+
+func (e *acceptanceEnv) testInvoice(t *testing.T) {
+	ctx := context.Background()
+	if _, err := e.db.Exec(ctx, `INSERT INTO tax_jurisdictions(code,display_name,currency,enabled) VALUES('INVS','Invoice Jurisdiction','USD',true)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(ctx, `INSERT INTO tax_rules(jurisdiction_id,rule_key,transaction_type,tax_basis,valid_from)
+		SELECT id,'service_tax','service','underlying_service',CURRENT_DATE FROM tax_jurisdictions WHERE code='INVS'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(ctx, `INSERT INTO tax_rule_versions(tax_rule_id,version,rate_basis_points,components,rounding_mode,active,created_by)
+		SELECT r.id,1,1800,'[{"code":"CGST","label":"CGST","rate_basis_points":900},{"code":"SGST","label":"SGST","rate_basis_points":900}]'::jsonb,'half_up',true,$1 FROM tax_rules r JOIN tax_jurisdictions j ON j.id=r.jurisdiction_id WHERE j.code='INVS'`, e.senderUser); err != nil {
+		t.Fatal(err)
+	}
+
+	code, raw := e.do(http.MethodPost, "/api/v1/accounts/"+e.senderAccount+"/invoices", e.senderToken, map[string]any{
+		"jurisdiction_code":          "INVS",
+		"transaction_type":           "service",
+		"recipient_name":             "Acme Recipient",
+		"recipient_billing_address":  "1 Test Street",
+		"supplier_registered_address": "2 Supplier Avenue",
+		"place_of_supply":            "Test Region",
+		"items":                      []map[string]any{{"description": "Consulting", "quantity": 1, "unit_amount_cents": 10000, "taxable": true}},
+	}, nil)
+	e.mustStatus(t, 201, code, raw)
+	var created struct {
+		ID        string `json:"id"`
+		Number    string `json:"invoice_number"`
+		Status    string `json:"status"`
+		Subtotal  int64  `json:"subtotal_cents"`
+		Tax       int64  `json:"tax_cents"`
+		Total     int64  `json:"total_cents"`
+		Balance   int64  `json:"balance_due_cents"`
+		TaxComponents []struct {
+			Code   string `json:"code"`
+			Amount int64  `json:"amount_cents"`
+		} `json:"tax_components"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ID == "" || created.Number == "" || created.Status != "issued" {
+		t.Fatalf("unexpected invoice identity: %+v", created)
+	}
+	if created.Subtotal != 10000 || created.Tax != 1800 || created.Total != 11800 || created.Balance != 11800 {
+		t.Fatalf("unexpected invoice totals: subtotal=%d tax=%d total=%d balance=%d", created.Subtotal, created.Tax, created.Total, created.Balance)
+	}
+	if len(created.TaxComponents) != 2 {
+		t.Fatalf("expected two configured tax components, got %+v", created.TaxComponents)
+	}
+
+	// Owner reads the invoice and downloads the PDF document.
+	code, raw = e.do(http.MethodGet, "/api/v1/invoices/"+created.ID, e.senderToken, nil, nil)
+	e.mustStatus(t, 200, code, raw)
+	code, raw = e.do(http.MethodGet, "/api/v1/invoices/"+created.ID+"/download", e.senderToken, nil, nil)
+	e.mustStatus(t, 200, code, raw)
+	if !strings.HasPrefix(string(raw), "%PDF") {
+		t.Fatalf("expected PDF document, got %q", string(raw[:min(16, len(raw))]))
+	}
+	// Operations reviews the invoice read-only.
+	code, raw = e.do(http.MethodGet, "/api/v1/invoices/"+created.ID, e.opsToken, nil, nil)
+	e.mustStatus(t, 200, code, raw)
+
+	// A credit note documents an adjustment without mutating the original.
+	code, raw = e.do(http.MethodPost, "/api/v1/invoices/"+created.ID+"/credit-notes", e.senderToken, map[string]any{"amount_cents": 500, "reason": "goodwill credit"}, nil)
+	e.mustStatus(t, 201, code, raw)
+	code, raw = e.do(http.MethodGet, "/api/v1/invoices/"+created.ID, e.senderToken, nil, nil)
+	e.mustStatus(t, 200, code, raw)
+	var after struct {
+		Status string `json:"status"`
+		Total  int64  `json:"total_cents"`
+	}
+	if err := json.Unmarshal(raw, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != "issued" || after.Total != 11800 {
+		t.Fatalf("adjustment mutated the original invoice: %+v", after)
+	}
+
+	// The account invoice list includes the issued document.
+	code, raw = e.do(http.MethodGet, "/api/v1/accounts/"+e.senderAccount+"/invoices", e.senderToken, nil, nil)
+	e.mustStatus(t, 200, code, raw)
+	if !strings.Contains(string(raw), created.ID) {
+		t.Fatalf("invoice list missing %s: %s", created.ID, string(raw))
 	}
 }
 

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/your-github-username/ledgerly/internal/token"
+	"github.com/codes-stories/ledgerly/internal/token"
 )
 
 func TestAuthAndRoleAuthorization(t *testing.T) {

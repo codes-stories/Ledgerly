@@ -112,6 +112,13 @@ func TestPlaidSyncStoresExternalTransactionsAndEncryptsToken(t *testing.T) {
 	if err != nil || synced.Added != 2 || synced.Modified != 1 || synced.Removed != 1 || synced.Cursor != "cursor-2" {
 		t.Fatalf("sync result=%+v err=%v", synced, err)
 	}
+	var storedCursor string
+	if err := db.QueryRow(ctx, `SELECT transactions_cursor FROM plaid_items WHERE provider_item_id=$1`, item.ItemID).Scan(&storedCursor); err != nil {
+		t.Fatal(err)
+	}
+	if storedCursor != "cursor-2" {
+		t.Fatalf("stored cursor = %q, want cursor-2", storedCursor)
+	}
 	if provider.seenToken != "access-token-test-only" {
 		t.Fatal("decrypted access token was not passed to provider")
 	}

@@ -13,10 +13,11 @@ import (
 	"time"
 
 	"errors"
+
+	taxpkg "github.com/codes-stories/ledgerly/internal/tax"
 	"github.com/go-pdf/fpdf"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	taxpkg "github.com/your-github-username/ledgerly/internal/tax"
 )
 
 type Service struct{ db *pgxpool.Pool }

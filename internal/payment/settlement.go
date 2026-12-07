@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
+	taxpkg "github.com/codes-stories/ledgerly/internal/tax"
 	"github.com/jackc/pgx/v5"
-	taxpkg "github.com/your-github-username/ledgerly/internal/tax"
 )
 
 var (

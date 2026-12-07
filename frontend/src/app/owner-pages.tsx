@@ -306,7 +306,7 @@ function ReceivedPayments({ account, request }: { account: Account; request: API
     <DataTable rows={received.rows} columns={[
       { key: 'sender_name', label: 'Sender', render: (row) => <b>{String(row.sender_name || 'Unknown sender')}{row.sender_business ? <small>{String(row.sender_business)}</small> : null}</b> },
       { key: 'reference', label: 'Reference', render: (row) => <Link className="detail-trigger" href={`/business/received/${row.id}`}>{String(row.reference)}</Link> },
-      { key: 'amount_cents', label: 'Received', render: (row) => money(Number(row.amount_cents), String(row.currency || account.currency)) },
+      { key: 'original_received_cents', label: 'Received', render: (row) => money(Number(row.original_received_cents), String(row.currency || account.currency)) },
       { key: 'settled_cents', label: 'Settled', render: (row) => money(Number(row.settled_cents), String(row.currency || account.currency)) },
       { key: 'returned_cents', label: 'Returned', render: (row) => money(Number(row.returned_cents), String(row.currency || account.currency)) },
       { key: 'remaining_eligible_cents', label: 'Remaining', render: (row) => <b>{money(Number(row.remaining_eligible_cents), String(row.currency || account.currency))}</b> },
@@ -374,12 +374,12 @@ function ReceivedDetail({ account, path, request, onError }: { account: Account;
       <Panel title="Receiver settlement decision" description="Settlement never re-debits your account: funds you already hold are allocated, and the unsettled remainder is returned to the sender.">
         {remaining > 0 ? <form className="settlement-form" onSubmit={startPreview}>
           <label>Settlement amount (USD)<input name="settlement_amount" inputMode="decimal" required placeholder="80.00" /></label>
-          <label>Return to sender now (optional, USD)<input name="return_amount" inputMode="decimal" placeholder="Leave blank to return nothing yet" /></label>
+          <label>Return to sender now (optional, USD)<input name="return_amount" inputMode="decimal" placeholder="Leave blank to return the full remainder" /></label>
           <button className="primary" disabled={busy}>{busy ? 'Checking…' : 'Preview settlement'}</button>
           <p className="muted" style={{ gridColumn: '1 / -1' }}>{String(data.tax_applicable ? `Tax applies: ${String(data.tax_reason)}` : `No configured tax rule applies — ${String(data.tax_reason || 'recorded as zero')}`)} · {String(data.fee_reason || 'No fees apply')}</p>
         </form> : <p className="notice">This payment is fully settled or returned — no eligible remainder remains.</p>}
         <div className="table-wrap"><table><thead><tr><th>Settlement reference</th><th>Settled</th><th>Returned</th><th>Tax</th><th>Fee</th><th>Status</th><th>Recorded</th></tr></thead><tbody>
-          {settlements.map((row) => <tr key={String(row.id)}><td className="mono">{String(row.settlement_reference)}</td><td>{money(Number(row.settlement_amount_cents), String(row.currency || currency))}</td><td>{money(Number(row.returned_cents), String(row.currency || currency))}</td><td>{money(Number(row.tax_cents), String(row.currency || currency))}</td><td>{money(Number(row.fee_cents), String(row.currency || currency))}</td><td><StateBadge value={row.status} /></td><td>{shortDate(row.created_at)}</td></tr>)}
+          {settlements.map((row) => <tr key={String(row.id)}><td className="mono">{String(row.settlement_reference)}</td><td>{money(Number(row.settlement_amount_cents), String(row.currency || currency))}</td><td>{money(Number(row.returned_amount_cents), String(row.currency || currency))}</td><td>{money(Number(row.tax_cents), String(row.currency || currency))}</td><td>{money(Number(row.fee_cents), String(row.currency || currency))}</td><td><StateBadge value={row.status} /></td><td>{shortDate(row.created_at)}</td></tr>)}
           {!settlements.length && <tr><td colSpan={7}><span className="muted">No settlements recorded yet.</span></td></tr>}
         </tbody></table></div>
         <div className="table-wrap" style={{ marginTop: 14 }}><table><thead><tr><th>Return reference</th><th>Amount</th><th>Journal</th><th>Recorded</th></tr></thead><tbody>

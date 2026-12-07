@@ -319,10 +319,25 @@ function SettlementQueue({ resource }: { resource: ReturnType<typeof useApiRows>
 
 function Reconciliation({ request }: { request: APIRequest }) {
   const cases = useApiRows(request, '/api/v1/ops/reconciliation/cases', 'cases');
+  const runs = useApiRows(request, '/api/v1/ops/reconciliation/runs', 'runs');
+  const latest = runs.rows[0];
+  const summary = (latest && typeof latest.summary === 'object' && latest.summary ? latest.summary : {}) as Record<string, unknown>;
+  const labels: Record<string, string> = {
+    matched: 'Matched (exact)', missing_internal: 'Unmatched external', missing_external: 'Unmatched internal',
+    amount_mismatch: 'Amount mismatch', date_mismatch: 'Date mismatch', duplicate_external: 'Duplicate external',
+    duplicate_internal: 'Duplicate internal', status_mismatch: 'Status mismatch',
+  };
+  const breakdown = Object.entries(labels)
+    .map(([key, label]) => ({ key, label, count: Number(summary[key] ?? 0) }))
+    .filter((entry) => entry.count > 0);
   return <>
-    <Notice message={cases.error} error />
+    <Notice message={cases.error || runs.error} error />
     <Panel title="Reconciliation runs" description="Compare imported external activity to posted internal ledger transactions. Read-only for the operations role.">
-      <div className="reconcile-banner"><div><b>Matching criteria</b><small>Amount in cents, currency, transaction date and status. Findings are review candidates; they never edit ledger records.</small></div></div>
+      <div className="reconcile-banner"><div><b>Matching criteria</b><small>Exact cents and calendar day auto-match; near matches within tolerance (1 cent / 1 day by default) are classified as findings for reviewer attention. Findings never edit ledger records.</small></div></div>
+      {latest
+        ? <div className="reconcile-banner"><div><b>Latest run</b><small>Status {String(latest.status)} · {String(latest.findings)} findings · started {shortDate(latest.created_at)}</small></div></div>
+        : <EmptyState title="No runs yet" detail="A reconciliation run appears here after the API starts or an authorized run completes." />}
+      {breakdown.length > 0 && <div className="balance-grid ops-metrics">{breakdown.map((entry) => <article className="metric-card" key={entry.key}><span>{entry.label}</span><strong>{entry.count}</strong></article>)}</div>}
       <div className="balance-grid ops-metrics"><article className="metric-card"><span>Open findings</span><strong>{cases.rows.filter((row) => row.status !== 'resolved').length}</strong></article><article className="metric-card"><span>Resolved findings</span><strong>{cases.rows.filter((row) => row.status === 'resolved').length}</strong></article></div>
     </Panel>
     <CasesTable rows={cases.rows} />

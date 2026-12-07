@@ -12,13 +12,13 @@ Audit date: 2026-12-06. Status is based on repository evidence; credential-depen
 | 6. Plaid sandbox | P1 | Implemented; live verification blocked | Review exact currency conversion; verify account and transaction cursor behavior; live test blocked on credentials. |
 | 7. Reconciliation and operations backend | P1 | In progress | Exact and one-cent/one-day matching, duplicate external and status/missing findings are integration-tested; complete broader duplicate-internal/resolution coverage. |
 | 8. Business owner frontend | P2 | Implemented; browser unverified | Validate end-to-end owner account, funding, card, payment and statement workflows; ensure errors/loading states. |
-| 9. Operations frontend | P2 | Implemented; browser unverified | Validate reconciliation run/detail/resolve, webhook and audit screens against realistic records. |
+| 9. Operations frontend | P2 | Implemented; browser unverified | Validate read-only reconciliation results/detail, webhook and audit screens against realistic records. |
 | 10. Testing and financial verification | P1 | Partial | Run all PostgreSQL integration tests, race/concurrent transition tests, build/lint/vet, Compose and direct API smoke tests. |
 | 11. Deployment and submission | P2 | Local only | Final docs, demo path and known limitations. Production deployment/HTTPS requires a deployment target and secrets. |
 
 ## Execution sequence
 
-1. Fix core correctness gaps first: precision-safe Plaid amount handling, explicit card/payment terminal transitions, and reconciliation query behavior.
+1. Core correctness gaps addressed: Plaid amount handling now converts once at the provider boundary to `shopspring/decimal` with an integer-cents test; card/payment terminal transitions (cancel, failure, return) are implemented and integration-tested; reconciliation query behavior is integration-tested.
 2. Add database and service tests for each behavior before calling it complete.
 3. Run full Go/PostgreSQL, frontend, migration and Compose checks.
 4. Update final verification from actual tool output. Do not convert unavailable provider credentials into a success claim.

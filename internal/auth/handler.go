@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
+	tokenpkg "github.com/codes-stories/ledgerly/internal/token"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	tokenpkg "github.com/your-github-username/ledgerly/internal/token"
 	"golang.org/x/crypto/bcrypt"
 )
 

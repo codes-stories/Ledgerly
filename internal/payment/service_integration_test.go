@@ -10,10 +10,10 @@ import (
 	"sync"
 	"testing"
 
+	beneficiarypkg "github.com/codes-stories/ledgerly/internal/beneficiary"
+	"github.com/codes-stories/ledgerly/internal/ledger"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	beneficiarypkg "github.com/your-github-username/ledgerly/internal/beneficiary"
-	"github.com/your-github-username/ledgerly/internal/ledger"
 )
 
 func TestOutboundPaymentReserveCompleteReturn(t *testing.T) {
